@@ -233,7 +233,7 @@ class CodexModel:
         return args + ['-']
 
     def __call__(self, messages, timeout):
-        prompt = ('You are a text-only stage-1 analysis engine. Return exactly one JSON action object. '
+        prompt = ('You are a text-only specification analysis engine. Return exactly one JSON action object. '
                   'Do not invoke native tools. The orchestrator executes Reader actions. '
                   'The following JSON contains the complete conversation; system content is the task, '
                   'user content after it is tool feedback, assistant content is prior actions.\n' +

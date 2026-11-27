@@ -1,6 +1,7 @@
 """Read-only tools. No subprocess, script execution, or network capability."""
 import copy
 import hashlib
+import time
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,36 @@ class Reader:
         self.root = Path(root).resolve(strict=True)
         self.log = Path(log) if log else None
         self.reads = {}
+        self.partial_reads = {}
+        self.contract_evidence = set()
+        self.contract_parts = {}
+        self.delivery_budget = 24000
+
+    def evidence_state(self):
+        return (copy.deepcopy(self.reads), copy.deepcopy(self.partial_reads), set(self.contract_evidence),
+                copy.deepcopy(self.contract_parts))
+
+    def restore_evidence(self, state):
+        self.reads, self.partial_reads, self.contract_evidence, self.contract_parts = state
+
+    def record_read(self, path, start, end, digest):
+        if start <= end:
+            ranges = self.reads.setdefault(path, [])
+            interval = (start, end, digest)
+            if interval not in ranges:
+                ranges.append(interval)
+
+    @staticmethod
+    def record_part(partials, key, start, end, total):
+        intervals = partials.setdefault(key, [])
+        if (start, end) not in intervals:
+            intervals.append((start, end))
+        reached = 0
+        for first, stop in sorted(intervals):
+            if first > reached:
+                break
+            reached = max(reached, stop)
+        return reached == total
 
     def path(self, name):
         if not isinstance(name, str) or Path(name).is_absolute() or '\\' in name:
@@ -70,26 +101,7 @@ class Reader:
                 result = {'entries': items[offset:offset + 100], 'total': len(items),
                           'truncated': offset + 100 < len(items), 'next_offset': offset + 100}
             elif op == 'read':
-                start = self.integer(action, 'start', 1, 1, 10_000_000)
-                count = self.integer(action, 'count', 120, 1, 200)
-                lines, digest = self.lines(name)
-                if start > max(1, len(lines)):
-                    raise ValueError('Start line exceeds file length')
-                selected, size = [], 0
-                for index in range(start - 1, min(len(lines), start - 1 + count)):
-                    line = lines[index]
-                    if size + len(line) > 24000:
-                        break
-                    selected.append({'line': index + 1, 'text': line})
-                    size += len(line)
-                if not selected and lines:
-                    raise ValueError('Single line exceeds 24000 characters; record coverage gap')
-                end = start + len(selected) - 1
-                canonical = self.canonical_name(name)
-                self.reads.setdefault(canonical, []).append((start, end, digest))
-                result = {'path': canonical, 'lines': selected, 'sha256': digest,
-                          'total_lines': len(lines), 'start': start, 'end': end,
-                          'truncated': end < len(lines), 'next_start': end + 1}
+                result = self.read(action)
             elif op == 'search':
                 result = self.search(action)
             elif op == 'batch':
@@ -103,6 +115,70 @@ class Reader:
                 stream.write(json.dumps({'action': action, 'result': result}, ensure_ascii=False) + '\n')
         return result
 
+    def read(self, action):
+        name = action.get('path', '.')
+        start = self.integer(action, 'start', 1, 1, 10_000_000)
+        count = self.integer(action, 'count', 120, 1, 200)
+        column = self.integer(action, 'start_column', 1, 1, 8_000_000)
+        lines, digest = self.lines(name)
+        if start > max(1, len(lines)):
+            raise ValueError('Start line exceeds file length')
+        file_end = max(1, len(lines))
+        default_end = min(file_end, start + count - 1)
+        boundary = self.integer(action, 'end', default_end, start, file_end)
+        continuation = {'end': boundary, 'count': count}
+        canonical = self.canonical_name(name)
+        base = {'path': canonical, 'sha256': digest, 'total_lines': len(lines)}
+        capacity = min(self.delivery_budget, 24000) - len(json.dumps(base, ensure_ascii=False)) - 400
+        selected, size = [], 0
+        if column == 1:
+            for index in range(start - 1, min(len(lines), boundary, start - 1 + count)):
+                entry = {'line': index + 1, 'text': lines[index]}
+                cost = len(json.dumps(entry, ensure_ascii=False)) + 2
+                if size + cost > capacity:
+                    break
+                selected.append(entry)
+                size += cost
+        if not selected and lines:
+            return self.read_line_part(base, start, lines[start - 1], column, capacity, boundary, continuation)
+        if column != 1:
+            raise ValueError('Start column exceeds file length')
+        end = start + len(selected) - 1
+        self.record_read(canonical, start, end, digest)
+        next_action = ({'tool': 'read', 'path': canonical, 'start': end + 1, **continuation}
+                       if end < min(boundary, len(lines)) else None)
+        return {**base, 'lines': selected, 'start': start, 'end': end,
+                'truncated': next_action is not None, 'next_start': end + 1, 'next_action': next_action}
+
+    def read_line_part(self, base, line, text, column, capacity, boundary, continuation):
+        if column > len(text):
+            raise ValueError('Start column exceeds line length')
+        start = column - 1
+        low, high = start, min(len(text), start + max(0, capacity))
+        while low < high:
+            middle = (low + high + 1) // 2
+            if len(json.dumps(text[start:middle], ensure_ascii=False)) <= capacity:
+                low = middle
+            else:
+                high = middle - 1
+        if low == start:
+            raise ValueError('No source text fits the remaining delivery budget')
+        path, digest = base['path'], base['sha256']
+        complete = self.record_part(self.partial_reads, (path, line, digest), start, low, len(text))
+        if complete:
+            self.record_read(path, line, line, digest)
+        if low < len(text):
+            next_action = {'tool': 'read', 'path': path, 'start': line, 'start_column': low + 1}
+        elif line < boundary:
+            next_action = {'tool': 'read', 'path': path, 'start': line + 1}
+        else:
+            next_action = None
+        if next_action:
+            next_action.update(continuation)
+        return {**base, 'partial_line': {'line': line, 'start_column': column, 'end_column': low,
+                                        'text': text[start:low], 'line_complete': complete},
+                'truncated': next_action is not None, 'next_action': next_action}
+
     def search(self, action):
         name = action.get('path', '.')
         query = action.get('query')
@@ -113,7 +189,12 @@ class Reader:
         limit = self.integer(action, 'limit', 20, 1, 40)
         paths = list(self.files(name))
         matches, skipped, size = [], [], 0
-        for index in range(offset, min(len(paths), offset + 100)):
+        edge_scan = getattr(self, "edge_search", False)
+        stop = len(paths) if edge_scan else min(len(paths), offset + 100)
+        deadline = time.monotonic() + 3
+        for index in range(offset, stop):
+            if edge_scan and index > offset and time.monotonic() >= deadline:
+                return self.search_result(action, matches, skipped, index, 1, len(paths))
             filename = paths[index]
             try:
                 lines, _ = self.lines(filename)
@@ -132,7 +213,7 @@ class Reader:
                 if matches and (len(matches) >= limit or size + cost > 6000):
                     return self.search_result(action, matches, skipped, index, number, len(paths))
                 matches.append(item); size += cost
-        return self.search_result(action, matches, skipped, min(len(paths), offset + 100), 1, len(paths))
+        return self.search_result(action, matches, skipped, stop, 1, len(paths))
 
     @staticmethod
     def search_result(action, matches, skipped, offset, line, total):
@@ -147,15 +228,36 @@ class Reader:
         if (not isinstance(actions, list) or not 1 <= len(actions) <= 8
                 or any(not isinstance(a, dict) or a.get('tool') not in ('read', 'search', 'list') for a in actions)):
             raise ValueError('batch requires 1–8 independent read/search/list actions; no nested batches')
-        before = copy.deepcopy(self.reads)
-        results = []
-        for item in actions:
-            results.append({'action': item, 'result': self.execute(item)})
-            if len(json.dumps(results, ensure_ascii=False)) > 24000:
-                self.reads = before
-                return {'not_delivered': True, 'reason': 'batch_result_exceeds_24000_chars',
-                        'instruction': 'Split this batch or narrow ranges; none of its new evidence was delivered.'}
-        return {'results': results, 'note': 'Each result is independent; inspect errors. Only returned read results are evidence.'}
+        budget = min(24000, self.delivery_budget)
+        before = self.evidence_state()
+        result = {'results': [{'action': item, 'result': None} for item in actions],
+                  'note': 'Inspect each result for errors and use any next_action to continue.'}
+
+        def collect(share):
+            previous_budget = self.delivery_budget
+            try:
+                self.delivery_budget = share
+                for row in result['results']:
+                    row['result'] = self.execute(row['action'])
+                    if len(json.dumps(result, ensure_ascii=False)) > budget:
+                        return False
+                return True
+            finally:
+                self.delivery_budget = previous_budget
+
+        available = budget - len(json.dumps(result, ensure_ascii=False))
+        if collect(budget):
+            return result
+        self.restore_evidence(before)
+        # Large reads may fit together when each returns a smaller page.
+        before = self.evidence_state()
+        for row in result['results']:
+            row['result'] = None
+        if available > 0 and collect(available // len(actions)):
+            return result
+        self.restore_evidence(before)
+        return {'not_delivered': True, 'reason': 'batch result exceeds the delivery budget',
+                'instruction': 'Split this batch or narrow ranges and retry.'}
 
     @staticmethod
     def integer(action, key, default, low, high):

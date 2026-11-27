@@ -7,10 +7,24 @@ import subprocess
 from .backend import BASE, CODEGRAPH_VERSION, FM_COMMIT, checked, environment
 from .graph import build_graph, compute_scope
 from .inputs import compilation_units, owner, prepare_snapshot, read_inputs, sha256
+from .value_flow import referenced_declarations
 
 
 def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def write_value_index(path, project, units):
+    root = str(project).rstrip("/") + "/"
+    with path.open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps({"schema_version": 1, "project": str(project)}) + "\n")
+        for unit in units:
+            definitions = (ident for ident, decl in unit["declarations"].items() if decl.get("definition")
+                           and decl["location"]["path"].startswith(root))
+            declarations = referenced_declarations(unit["declarations"], unit["calls"], unit["value_flow"],
+                                                    definitions)
+            stream.write(json.dumps({**unit, "declarations": declarations}, ensure_ascii=False,
+                                    separators=(",", ":")) + "\n")
 
 
 def analyze(*, target, compile_commands, output, configuration, entries=(), reuse_libraries=None,
@@ -65,6 +79,8 @@ def analyze(*, target, compile_commands, output, configuration, entries=(), reus
                              "status": "parsed" if mapped in parsed else "analysis_parse_failed"})
 
         graph = build_graph(raw, project, copies, failed)
+        index_path = output / "value-flow.jsonl"
+        write_value_index(index_path, project, raw["units"])
         scope = compute_scope(graph, entries)
         reached = set(scope["reached_ids"])
         relevant_gaps = [gap for gap in graph["analysis_gaps"] if gap["caller"] in reached]
@@ -94,7 +110,8 @@ def analyze(*, target, compile_commands, output, configuration, entries=(), reus
                 "clang_default_c_mode": default_mode, "clang_default_target": target_triple,
                 "databases": [{"path": str(path), "sha256": sha256(path)} for path in databases],
                 "snapshot_files": snapshot,
-                "raw_graph": "raw-graph.json",
+                "raw_graph": "raw-graph.json", "raw_graph_sha256": sha256(raw_path),
+                "value_flow_index": index_path.name, "value_flow_index_sha256": sha256(index_path),
                 "adapter_files": {path.name: sha256(path) for path in sorted(Path(__file__).parent.glob("*.py"))},
             },
         }

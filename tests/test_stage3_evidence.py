@@ -1,5 +1,6 @@
 """Check production evidence against saved Stage 2 material and source failures."""
 
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
@@ -62,6 +63,28 @@ class ProductionEvidence(unittest.TestCase):
                 source["file_id"], source["start_line"], source["end_line"])["id"])
         self.assertIn("TOPLEVEL_SPEC.md", next(s["path"] for s in sources.values() if s["kind"] == "background"))
         self.assertIn("project/target/src/solver.c", payload["compile_arguments"])
+
+    def test_stage_two_top_level_requirement_reaches_stage_three_without_resupply(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = root / "goal.md"
+            spec.write_text("The output must remain sorted.")
+            handoff = json.loads(STAGE2.read_bytes())
+            alias = "requirements/0/goal.md"
+            handoff["external_materials"][alias] = {
+                "path": str(spec), "sha256": sha256(spec.read_bytes()).hexdigest(),
+            }
+            result = root / "stage2.json"
+            result.write_text(json.dumps(handoff))
+            for supplied in (None, spec):
+                evidence = load_evidence(result, stage1_result=STAGE1, top_level_spec=supplied)
+                sources = evidence.for_need(first_need(evidence, "build"))["sources"]
+                requirement, = [row for row in sources if row["kind"] == "top_level"]
+                self.assertEqual(requirement["path"], alias)
+            spec.write_text("Changed after stage two.")
+            material = evidence.for_need(first_need(evidence, "build"))
+            self.assertTrue(any(row["path"] == alias for row in material["read_errors"]))
+            self.assertFalse(any(row["path"] == alias for row in material["sources"]))
 
     def test_missing_and_changed_sources_only_block_their_locations(self):
         with TemporaryDirectory() as directory:

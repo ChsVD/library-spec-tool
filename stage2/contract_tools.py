@@ -117,27 +117,44 @@ class ContractTools:
                 self.calls[key] = {"name": detail["name"], "type": detail.get("type"), "location": call["location"],
                                    "caller": call["caller"], "profile": compiler_profile(materials, nodes[call["caller"]])}
         self.looked_up = {}
+        self.pins = {}
         self.proposals = {}
 
-    def lookup(self, action):
-        return self._lookup(action, pinned=False)
+    def pin(self, audit):
+        rules = {}
+        for key in self.calls:
+            ref = audit[key]["interface_version"]
+            hit = {k: ref[k] for k in ("status", "id", "version", "digest") if k in ref}
+            if hit["status"] == "matched":
+                hit["spec"] = self.log.store.read_revision(hit["id"], ref["profile"], hit["version"], hit["digest"])
+                rules[hit["digest"]] = hit["spec"]
+            self.pins[key] = hit
+        return rules
 
-    def lookup_pinned(self, action):
-        return self._lookup(action, pinned=True)
+    def lookup(self, action, *, budget=24000):
+        return self._lookup(action, pinned=False, budget=budget)
 
-    def _lookup(self, action, pinned):
+    def lookup_pinned(self, action, *, budget=24000):
+        return self._lookup(action, pinned=True, budget=budget)
+
+    def _lookup(self, action, pinned, budget):
         ids = action.get("call_ids", [action.get("call_id")])
-        if not isinstance(ids, list) or not ids or any(k not in self.calls for k in ids):
+        if not isinstance(ids, list) or not ids or any(not isinstance(k, str) or k not in self.calls for k in ids):
             raise ValueError("lookup needs builtin call IDs from this task")
-        rules, calls = {}, {}
+        rules, calls, observations = {}, {}, {}
         for key in ids:
             c = self.calls[key]
-            result = (self.looked_up[key] if pinned else self.log.store.lookup(c["name"], c["profile"]))
-            self.looked_up[key] = result
+            result = (self.pins[key] if pinned else self.log.store.lookup(c["name"], c["profile"]))
+            observations[key] = result
             if result["status"] == "matched":
                 rules[result["digest"]] = result["spec"]
             calls[key] = {"operation": c["name"], **{k: v for k, v in result.items() if k != "spec"}}
-        return {"calls": calls, "rules": rules}
+        reply = {"calls": calls, "rules": rules}
+        if len(json.dumps(reply, ensure_ascii=False)) > budget:
+            return {"not_delivered": True, "reason": "builtin rules exceed the remaining delivery budget",
+                    "instruction": "Query fewer call IDs or record the missing contract evidence."}
+        self.looked_up.update(observations)
+        return reply
 
     def propose(self, action):
         ids = action.get("call_ids")
@@ -193,7 +210,8 @@ class ContractTools:
         return {k: row.get(k) for k in ("proposal_id", "status", "review_reason", "spec")}
 
     def attach(self, reader, role):
-        reader.contract_actions = {"lookup_contract": self.lookup}
+        lookup = self.lookup_pinned if role == "pinned" else self.lookup
+        reader.contract_actions = {"lookup_contract": lambda action: lookup(action, budget=reader.delivery_budget)}
         if role == "write":
             reader.contract_actions["propose_contract_change"] = self.propose
         elif role == "contract_review":

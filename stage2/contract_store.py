@@ -55,13 +55,16 @@ class ContractStore:
             return {"status": "configuration_mismatch" if profiles else "missing"}
         ident = profiles[key]
         ref = index["heads"][ident][key]
-        fingerprint = ref["digest"]
+        return {"status": "matched", "id": ident, **ref,
+                "spec": self.read_revision(ident, profile, ref["version"], ref["digest"])}
+
+    def read_revision(self, ident, profile, version, fingerprint):
         if fingerprint not in self._bodies:
-            spec = json.loads(self.revision(ident, key, ref["version"]).read_text())["spec"]
+            spec = json.loads(self.revision(ident, digest(profile), version).read_text(encoding="utf-8"))["spec"]
             if digest(spec) != fingerprint:
                 raise ValueError("published contract digest mismatch")
             self._bodies[fingerprint] = spec
-        return {"status": "matched", "id": ident, **ref, "spec": self._bodies[fingerprint]}
+        return self._bodies[fingerprint]
 
     def publish(self, proposal):
         """Compare-and-swap under a directory lock. Replaying an approval is idempotent."""

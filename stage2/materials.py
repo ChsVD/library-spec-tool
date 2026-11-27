@@ -10,9 +10,19 @@ class MaterialReadError(ValueError):
     """A task's required material cannot be delivered."""
 
 
+def relocated_source_alias(path, aliases):
+    parts = path.split("/project/")
+    for offset in range(1, len(parts)):
+        alias = "project/" + "/project/".join(parts[offset:])
+        if alias in aliases:
+            return alias
+    return None
+
+
 class Materials:
-    def __init__(self, stage1_path, stage1, background, contracts, output):
+    def __init__(self, stage1_path, stage1, background, contracts, output, *, top_level_spec=()):
         self.root = stage1_path.parent
+        self.stage1 = stage1
         self.definitions = {}
         self.compiler_info = stage1["provenance"]
         self.contract_log = None
@@ -20,6 +30,7 @@ class Materials:
         self.digests = {}
         self.reference_paths = {}
         self.background = []
+        self.top_level_spec = []
         self.contracts = {}
         for item in stage1["provenance"]["snapshot_files"]:
             alias = item["path"]
@@ -49,6 +60,13 @@ class Materials:
             ]
         for i, path in enumerate(background):
             self.background.append(include(f"background/{i}", path))
+        if isinstance(top_level_spec, (str, Path)):
+            top_level_spec = [top_level_spec]
+        for i, path in enumerate(top_level_spec):
+            path = Path(path).resolve(strict=True)
+            if not path.is_file():
+                raise ValueError(f"top-level specification must be a text file: {path}")
+            self.top_level_spec.append(include(f"requirements/{i}", path))
         if contracts:
             file = Path(contracts).resolve(strict=True)
             loaded = json.loads(file.read_text(encoding="utf-8"))
@@ -78,13 +96,17 @@ class Materials:
                     "line": loc["line"], "column": loc["column"],
                 })
         self.compile_args = {}
+        self.compile_units = {}
+        self.ambiguous_compile_units = set()
         database = self.paths.get("project/compile_commands.json")
         if database:
             for command in json.loads(database.read_text(encoding="utf-8")):
-                marker = "/project/"
-                if marker in command["file"]:
-                    relative = "project/" + command["file"].rsplit(marker, 1)[1]
-                    self.compile_args[relative] = command["arguments"]
+                alias = relocated_source_alias(command["file"], self.paths)
+                if alias:
+                    if alias in self.compile_units and self.compile_units[alias] != command:
+                        self.ambiguous_compile_units.add(alias)
+                    self.compile_args[alias] = command["arguments"]
+                    self.compile_units[alias] = command
 
     def add(self, alias, path, expected=None):
         if not path.is_file():
@@ -132,7 +154,33 @@ class SourceReader(Reader):
         prefix = "" if directory == "." else directory.rstrip("/") + "/"
         yield from (name for name in sorted(self.materials.paths) if name == directory or name.startswith(prefix))
 
+    def body_range_end(self, path, start):
+        end = start - 1
+        for first, last in sorted(self.body_ranges.get(path, ())):
+            if first > end + 1:
+                break
+            end = max(end, last)
+        return end
+
+    def body_contains(self, ref):
+        return self.body_range_end(ref["path"], ref["start"]) >= ref["end"]
+
     def execute(self, action):
+        if hasattr(self, "body_ranges"):
+            scope_error = {"error": "Outside local body review. Assume the direct call demand; "
+                                    "report the missing guarantee if it does not suffice."}
+            if action.get("tool") not in ("read", "batch"):
+                return scope_error
+            if action["tool"] == "read":
+                start, count = action.get("start", 1), action.get("count", 120)
+                path = action.get("path")
+                if type(start) is not int or type(count) is not int or not isinstance(path, str):
+                    return {"error": "expected a packet path, integer start and count"}
+                last = self.body_range_end(path, start)
+                end = action.get("end", min(last, start + count - 1))
+                if last < start or type(end) is not int or end > last:
+                    return scope_error
+                action = {**action, "end": end}
         if action.get("tool") == "list":
             offset = self.integer(action, "offset", 0, 0, 1_000_000)
             files = list(self.files(action.get("path", ".")))
@@ -156,8 +204,8 @@ class SourceReader(Reader):
         if not 1 <= start <= end <= len(lines):
             raise MaterialReadError(f"invalid source interval: {path}:{start}-{end}")
         text = "\n".join(lines[start - 1:end])
-        self.reads.setdefault(path, []).append((start, end, digest))
-        result = {"path": path, "start": start, "end": end, "text": text}
+        self.record_read(path, start, end, digest)
+        result = {"path": path, "start": start, "end": end, "text": text, "sha256": digest}
         self.attach_definitions(result)
         return result
 
@@ -169,7 +217,9 @@ class SourceReader(Reader):
         if type(start) is not int or type(end) is not int or not 1 <= start <= end:
             raise ValueError(f"invalid citation: {citation}")
         last = start - 1
-        for first, final, _ in sorted(intervals):
+        for first, final, digest in sorted(intervals):
+            if digest != self.materials.digests.get(path):
+                continue
             if first <= last + 1:
                 last = max(last, final)
             if last >= end:

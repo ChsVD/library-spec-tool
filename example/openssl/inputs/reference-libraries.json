@@ -1,0 +1,16 @@
+{
+  "libraries": [
+    {
+      "id": "mini-gmp",
+      "role": "reference",
+      "root": "../references/mini-gmp",
+      "version": "fc37ed44f9ac3142c85499f6d0752dc7768695cc"
+    },
+    {
+      "id": "sm2",
+      "role": "reference",
+      "root": "../references/sm2",
+      "version": "185efb11e0d0f6f55a41d8317b7e7f7e2c983336"
+    }
+  ]
+}

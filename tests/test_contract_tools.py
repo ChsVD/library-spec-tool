@@ -46,11 +46,16 @@ class ContractToolTests(unittest.TestCase):
             {"caller": "trial", "kind": "compiler_builtin", "name": name,
              "location": {"path": "trial.c", "line": i, "column": 2}} for i, name in enumerate(SPEC["operations"], 4)]}
         self.stage1 = self.unit.parents[2] / "stage1.json"
+        raw = self.stage1.with_name("clang.json")
+        raw.write_text(json.dumps({"units": [
+            {"source": str(self.unit), "declarations": {}, "calls": [], "value_flow": {"slots": {}, "writes": []}}
+        ]}))
         self.stage1.write_text(json.dumps({
             "schema_version": 1, "configuration": "test", "status": "analysis_completed",
             "libraries": {"target": {"snapshot_root": "project/lib-target"}}, "scope": compute_scope(graph, ["trial"]),
             "graph": graph, "coverage": {"translation_units": []},
             "provenance": {"clang_version": "clang fixture", "clang_default_target": "x86_64-linux",
+                           "raw_graph": raw.name, "raw_graph_sha256": sha256(raw),
                            "snapshot_files": [{"path": f.relative_to(db.parent).as_posix(),
                                                "sha256": sha256(f)} for f in (self.unit, db)]}}))
         self.decisions = []
@@ -64,6 +69,8 @@ class ContractToolTests(unittest.TestCase):
             data = json.loads(messages[1]["content"])
             self.requests.append(data)
             finish = lambda report: json.dumps({"tool": "finish", "report": report})
+            if role == "edge":
+                return finish({"bindings": [], "notes": [], "function_coverage": {"status": "complete", "reason": "fixture body enumerated", "evidence": [{k: data["source"][ident][k] for k in ("path", "start", "end")}]}})
             if "proposals" in data:
                 if len(messages) == 2:
                     proposal = data["proposals"][0]
@@ -99,7 +106,8 @@ class ContractToolTests(unittest.TestCase):
                                            "needed": "valid phase"} for k in task["outgoing"]]}],
                     "edge_proposals": []})
             early_return = "if(last<0) return 0;" in data["source"][ident]["text"]
-            return finish({"functions": [{"function_id": ident, "status": "approved", "reason": "fixture"}],
+            return finish({"functions": [{"function_id": key, "status": "approved", "reason": "fixture",
+                                          "open_obligations": []} for key in data["drafts"]],
                            "edge_reviews": [], "call_checks": [{"call_id": k, "reason": "fixture path audit",
                            "status": "conflict" if early_return and row["call"]["detail"]["name"] == "__builtin_va_end" else "compatible"} for k, row in data["audit_calls"].items()]})
         return model
@@ -126,7 +134,10 @@ class ContractToolTests(unittest.TestCase):
         row, = log["events"]
         self.assertEqual((row["operation"], row["base_version"], row["proposed_version"]), ("modify", 1, 2))
         self.assertNotEqual(row["before"], row["spec"])
-        self.assertEqual(result, self.stage("first", resume=True))
+        refreshed = self.stage("first", resume=True)
+        record, = refreshed["functions"].values()
+        self.assertEqual({c["contract"]["version"] for c in record["call_checks"].values()}, {2})
+        self.assertEqual(next(iter(result["functions"].values()))["draft"], record["draft"])
 
     def test_cas_recovery_and_scope_mismatch(self):
         self.reject_first = False
@@ -140,6 +151,32 @@ class ContractToolTests(unittest.TestCase):
         self.assertEqual(ContractStore(self.store).publish({**row, "proposal_id": "competing"}), "stale")
         self.assertEqual(ContractStore(self.store).lookup("__builtin_va_end", {"language": "other"})["status"],
                          "configuration_mismatch")
+
+    def test_resume_reviews_pending_builtin_proposal_before_redrafting(self):
+        from stage2.codex_backend import BackendError
+
+        self.reject_first = False
+        output = self.root / "interrupted"
+
+        def factory(role, ident):
+            delegate = self.factory(role, ident)
+
+            def model(messages, timeout):
+                if "proposals" in json.loads(messages[1]["content"]):
+                    raise BackendError("fixture interrupted review")
+                return delegate(messages, timeout)
+            return model
+
+        with self.assertRaisesRegex(BackendError, "interrupted review"):
+            run(stage1_result=self.stage1, output=output, model_factory=factory,
+                contract_store_root=self.store, max_revisions=0)
+        event, = json.loads((output / "contract-changes.json").read_text())["events"]
+        self.assertEqual(event["status"], "pending")
+        self.requests.clear()
+        result = self.stage("interrupted", resume=True)
+        self.assertEqual(self.requests[0]["proposals"][0]["proposal_id"], event["proposal_id"])
+        self.assertEqual(self.decisions, ["approve"])
+        self.assertEqual(result["status"], "completed")
 
     def test_tool_roles_and_same_spelling_without_builtin_evidence(self):
         from stage2.contract_tools import ContractTools
@@ -162,6 +199,50 @@ class ContractToolTests(unittest.TestCase):
         self.assertNotIn("propose_contract_change", reviewer.contract_actions)
         with self.assertRaises(ValueError):
             tools.lookup({"call_id": "nonexistent"})
+
+    def test_builtin_reviews_observe_pinned_revisions_and_lookup_delivery(self):
+        from stage2.contract_tools import ContractTools
+        from stage2.materials import Materials
+        from stage2.schedule import plan, task_description
+
+        self.reject_first = False
+        self.stage("seed")
+        stage1 = json.loads(self.stage1.read_bytes())
+        output = self.root / "seed"
+        materials = Materials(self.stage1, stage1, [], None, output)
+        materials.contract_log = ContractLog(output, ContractStore(self.store))
+        _, nodes, _, outgoing, incoming, deps = plan(stage1, {}, materials)
+        task = task_description(["trial"], nodes, outgoing, incoming, deps, {})
+        tools = ContractTools(task, nodes, materials)
+        key, call = next(iter(tools.calls.items()))
+        old = materials.contract_log.store.lookup(call["name"], call["profile"])
+        audit = {}
+        for call_id, current in tools.calls.items():
+            hit = materials.contract_log.store.lookup(current["name"], current["profile"])
+            ref = {name: value for name, value in hit.items() if name != "spec"}
+            audit[call_id] = {"interface_version": {**ref, "profile": current["profile"]}}
+        self.modify = True
+        self.stage("modified")
+        self.assertEqual(materials.contract_log.store.lookup(call["name"], call["profile"])["version"], 2)
+        self.assertEqual(tools.pin(audit), {old["digest"]: old["spec"]})
+        reviewer = materials.reader()
+        tools.attach(reviewer, "pinned")
+        self.assertEqual(set(reviewer.contract_actions), {"lookup_contract"})
+        result = reviewer.contract_actions["lookup_contract"]({"call_id": key})
+        self.assertEqual(result["calls"][key]["version"], 1)
+
+        writer = materials.reader()
+        tools = ContractTools(task, nodes, materials)
+        tools.attach(writer, "write")
+        action = {"call_ids": list(tools.calls)}
+        writer.delivery_budget = 200
+        self.assertTrue(writer.contract_actions["lookup_contract"](action)["not_delivered"])
+        with self.assertRaisesRegex(ValueError, "lookup each builtin"):
+            tools.require_lookups()
+        writer.delivery_budget = 24000
+        result = writer.contract_actions["lookup_contract"](action)
+        self.assertEqual(result["calls"][key]["version"], 2)
+        tools.require_lookups()
 
     def test_unrelated_entry_does_not_change_requests(self):
         self.reject_first = False

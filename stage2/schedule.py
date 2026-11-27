@@ -1,5 +1,5 @@
 """Derive the current workload and call requirements from saved results."""
-from collections import Counter, defaultdict
+from collections import defaultdict
 from copy import deepcopy
 import hashlib
 import json
@@ -7,75 +7,37 @@ import json
 from stage1.graph import compute_scope
 
 
+UNRESOLVED_DISCOVERY_KINDS = {"analysis_gap", "unresolved", "runtime_source"}
+
+
 def digest(value):
     data = json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
     return hashlib.sha256(data).hexdigest()
 
 
-def resolved_direct_calls(graph, proposals, materials):
-    """Match reviewed target identities to individual named stage-one gaps."""
-    if not proposals:
-        return {}
-    nodes = graph["nodes"]
-    by_site = defaultdict(list)
-    for ident, proposal in proposals.items():
-        site = tuple(proposal[k] for k in ("caller", "path", "line", "column"))
-        by_site[site].append(ident)
-
-    def site_key(caller, loc):
-        path = materials.alias(nodes[caller]["library"], loc["path"])
-        return caller, path, loc["line"], loc.get("column")
-
-    gaps = defaultdict(list)
-    for gap in graph["analysis_gaps"]:
-        key = site_key(gap["caller"], gap["location"])
-        if key in by_site:
-            gaps[key].append(gap)
-    # A macro expansion can map several calls to one source position.
-    competing = set()
-    for edge in graph["edges"].values():
-        for loc in edge["callsites"]:
-            key = site_key(edge["caller"], loc)
-            if key in gaps:
-                competing.add(key)
-    for call in graph["external_calls"]:
-        competing.add(site_key(call["caller"], call["location"]))
-
-    names = Counter(n["name"] for n in nodes.values())
-    matched = {}
-    for key, records in gaps.items():
-        if key in competing or len(records) != 1 or len(by_site[key]) != 1 or not key[3]:
-            continue
-        gap = records[0]
-        ident = by_site[key][0]
-        proposal = proposals[ident]
-        node = nodes[proposal["callee"]]
-        if (gap["reason"] != "unconfirmed_call_target" or gap.get("name") != node["name"]
-                or names[node["name"]] != 1 or node["status"] != "definition"
-                or set(gap.get("candidate_ids", [])) - {proposal["callee"]}):
-            continue
-        source = node["source"]
-        path = materials.alias(node["library"], source["path"])
-        if node.get("linkage") == "internal" and path != key[1]:
-            continue
-        if any(ref["path"] == path and ref["start"] <= source["line"] <= ref["end"]
-               for ref in proposal["evidence"]):
-            matched[ident] = gap
-    return matched
-
-
-def plan(stage1, proposals, materials):
+def plan(stage1, proposals, materials, discovery=None):
     graph = deepcopy(stage1["graph"])
     nodes = graph["nodes"]
-    resolved = resolved_direct_calls(graph, proposals, materials)
+    resolved_sites = {(caller, site) for caller, result in (discovery or {}).items()
+                      for site, row in result.get("sites", {}).items() if row["status"] == "complete"}
+    resolved_locations = {(caller, row["location"]["path"], row["location"]["line"], row["location"]["column"])
+                          for caller, result in (discovery or {}).items()
+                          for row in result.get("sites", {}).values() if row["status"] == "complete"}
+
+    def resolved(record):
+        loc = record["location"]
+        caller = record["caller"]
+        path = materials.alias(nodes[caller]["library"], loc["path"])
+        return (caller, loc.get("site_id")) in resolved_sites or (
+            caller, path, loc.get("line"), loc.get("column")) in resolved_locations
     if proposals:
         for ident, proposal in proposals.items():
-            src = nodes[proposal["caller"]]["source"]
+            location = proposal["path"].removeprefix(materials.alias("target", ""))
             graph["edges"]["stage2-" + ident] = {
                 "caller": proposal["caller"], "callee": proposal["callee"],
-                "callsites": [{"path": src["path"], "line": proposal["line"], "column": proposal["column"],
-                               "kind": "direct" if ident in resolved else "indirect_candidate", "evidence": "stage2_review",
-                               "proposal_id": ident}],
+                "callsites": [{"path": location, "line": proposal["line"], "column": proposal["column"],
+                               "kind": proposal["binding_kind"], "evidence": "stage2_discovery",
+                               "site_id": proposal.get("site_id"), "proposal_id": ident}],
             }
         scope = compute_scope(graph, stage1["scope"]["entry_ids"])
     else:
@@ -100,22 +62,35 @@ def plan(stage1, proposals, materials):
         if callee:
             incoming[callee][key] = calls[key]
 
+    staged_sites = {(row["caller"], row["callee"], row["site_id"]) for row in proposals.values()
+                    if row.get("site_id")}
     for edge in graph["edges"].values():
         caller, callee = edge["caller"], edge["callee"]
         for site in edge["callsites"]:
+            if "proposal_id" not in site and (caller, callee, site.get("site_id")) in staged_sites:
+                continue
             kind = "reuse" if nodes[callee]["library"] != "target" else "internal"
             loc = {k: site.get(k) for k in ("path", "line", "column")}
             extra = {"source_kind": site["kind"], "evidence": site["evidence"]}
+            if site.get("site_id"):
+                extra["site_id"] = site["site_id"]
             if "proposal_id" in site:
                 extra["proposal"] = proposals[site["proposal_id"]]
-                if site["proposal_id"] in resolved:
-                    extra["resolved_stage1_gap"] = resolved[site["proposal_id"]]
             add(caller, callee, loc, kind, extra)
+    kept_boundaries = {(caller, row["location"]["path"], row["location"]["line"], row["location"]["column"])
+                       for caller, result in (discovery or {}).items() for row in result.get("sites", {}).values()
+                       if row.get("keep_external_call")}
     for record in graph["external_calls"]:
+        site = (record["caller"], record["location"].get("site_id"))
+        loc = record["location"]
+        caller = record["caller"]
+        key = (caller, materials.alias(nodes[caller]["library"], loc["path"]), loc.get("line"), loc.get("column"))
+        if resolved(record) and key not in kept_boundaries:
+            continue
         add(record["caller"], None, record["location"], "external", record)
-    resolved_keys = {digest(gap) for gap in resolved.values()}
     for record in graph["analysis_gaps"]:
-        if resolved_keys and digest(record) in resolved_keys:
+        site = (record["caller"], record["location"].get("site_id"))
+        if resolved(record):
             continue
         add(record["caller"], None, record["location"], "unresolved", record)
     # A reference-mediated callback may be known only as a scheduling dependency.
@@ -134,12 +109,15 @@ def task_description(members, nodes, outgoing, incoming, dependencies, valid, *,
     upstream = {}
     for parent in sorted(parents - set(members) - set(peers)):
         result = valid.get(parent)
-        usable = result and result["status"] in ("approved", "conditional")
+        status = result and result.get("generation_status", result["status"])
+        usable = status in ("approved", "conditional")
         upstream[parent] = None
         if usable:
             draft = result["draft"]
             upstream[parent] = {k: draft[k] for k in ("cases", "assumptions")}
-            upstream[parent]["status"] = result["status"]
+            upstream[parent]["status"] = status
+            if result.get("body_review") is not None:
+                upstream[parent]["body_review"] = result["body_review"]
             upstream[parent]["call_requirements"] = [
                 requirement for requirement in draft["call_requirements"] if requirement["call_id"] in incoming_calls
             ]

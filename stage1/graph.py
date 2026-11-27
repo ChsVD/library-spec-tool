@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .inputs import owner
+from .value_flow import function_refs
 
 
 def layers(graph):
@@ -106,6 +107,34 @@ def build_graph(raw, project, copies, failed_units):
             if decl["linkage"] == "external":
                 definitions[decl["symbol"]].add(ident)
 
+    # Link older forward declarations to the definition compiled in the same unit.
+    for unit in raw["units"]:
+        decls = unit["declarations"]
+        for ast_id, decl in decls.items():
+            ident = declarations.get((unit["source"], ast_id))
+            if not ident:
+                continue
+            previous = decl.get("previous")
+            while previous in decls:
+                declarations[unit["source"], previous] = ident
+                previous = decls[previous].get("previous")
+        if failed_target:
+            continue
+        values = (record["value"] for record in unit.get("value_flow", {}).get("writes", []))
+        arguments = (argument for call in unit["calls"] for argument in call.get("arguments", []))
+        call_values = (call.get("value") for call in unit["calls"] if not call["callee"])
+        for expressions in (values, arguments, call_values):
+            for value in expressions:
+                for ref in function_refs(value):
+                    decl = decls.get(ref)
+                    if not decl or decl.get("linkage") != "external" or definitions.get(decl["symbol"]):
+                        continue
+                    library, loc = relative(decl["location"])
+                    if library and library != "target":
+                        ident = function_id(library, loc, decl["symbol"], decl["type"])
+                        if ident not in nodes:
+                            register(decl, "reference_declaration")
+
     # Preserve legacy lexical information for translation units that Clang did not parse.
     # Unconfirmed header and inactive C definitions stay in raw-graph.json.
     for entry in raw["functions"]:
@@ -151,7 +180,7 @@ def build_graph(raw, project, copies, failed_units):
             caller = declarations.get((unit["source"], call["caller"]))
             if not caller:
                 continue
-            loc = call["location"]
+            loc = {**call["location"], **({"site_id": call["site_id"]} if "site_id" in call else {})}
             decl = decls.get(call["callee"])
             if decl and decl.get("compiler_builtin"):
                 external.append({"caller": caller, "location": relative(loc)[1], "name": decl["name"],

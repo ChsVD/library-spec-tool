@@ -93,7 +93,7 @@ def main():
         if not allow_errors:
             attempted.add(task[0])
             if ast is not None:
-                units.append(collect(ast, task[0], task[1], clang._call_target_id))
+                units.append(collect(ast, task[0], task[1], project))
         parses.append({"source": str(task[0]), "partial_ast_allowed": allow_errors,
                        "ast_available": ast is not None})
         return ast

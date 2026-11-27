@@ -4,10 +4,12 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from stage1.graph import compute_scope
 from stage1.inputs import sha256
 from stage1.pipeline import analyze
+from stage2.exchange import validate_review
 from stage2.pipeline import run
 
 
@@ -24,8 +26,26 @@ class StageTwoTests(unittest.TestCase):
         self.output = self.root / "stage2"
         self.writes = []
         self.audits = []
+        self.review_tasks = []
+        self.edge_tasks = []
         self.interrupt = None
         self.conflict = set()
+        self.body_obligations = {}
+
+    def test_cli_freezes_effective_model_settings_from_configuration(self):
+        from stage2 import __main__ as cli
+        config_dir = self.root / ".codex"
+        config_dir.mkdir()
+        (config_dir / "config.toml").write_text('model = "configured"\nmodel_reasoning_effort = "high"\n')
+        with patch.object(cli.Path, "home", return_value=self.root), patch.object(cli, "run") as entry, \
+                patch.object(cli, "CodexModel") as backend, patch("builtins.print"):
+            entry.return_value = {"status": "completed", "functions": {}, "contract_changes": ""}
+            cli.main(["--stage1", "graph", "--output", "run", "--model", "explicit"])
+            options = entry.call_args.kwargs
+            self.assertEqual(options["model_identity"],
+                             {"backend": "codex", "model": "explicit", "reasoning_effort": "high"})
+            options["model_factory"]("review", "f")
+            backend.assert_called_once_with("explicit", reasoning_effort="high")
 
     def source(self, name, text, library="target", definition=True):
         path = self.project / library / (name + ".c")
@@ -48,13 +68,18 @@ class StageTwoTests(unittest.TestCase):
         graph = {"nodes": self.nodes, "edges": self.edges, "analysis_gaps": self.gaps, "external_calls": []}
         scope = compute_scope(graph, entries)
         self.input = self.root / "stage1/stage1.json"
+        raw = self.input.with_name("clang.json")
+        raw.write_text(json.dumps({"units": [
+            {"source": str(file), "declarations": {}, "calls": [], "value_flow": {"slots": {}, "writes": []}}
+            for file in self.project.rglob("*.c")
+        ]}))
         libraries = {node["library"] for node in self.nodes.values()}
         self.input.write_text(json.dumps({
             "schema_version": 1, "status": "partial_analysis" if self.gaps else "analysis_completed",
             "configuration": "Linux x86_64",
             "libraries": {name: {"snapshot_root": "project/" + name} for name in libraries},
             "graph": graph, "scope": scope, "coverage": {"translation_units": []},
-            "provenance": {"snapshot_files": [
+            "provenance": {"raw_graph": raw.name, "raw_graph_sha256": sha256(raw), "snapshot_files": [
                 {"path": file.relative_to(self.project).as_posix(), "sha256": sha256(file)}
                 for file in self.project.rglob("*") if file.is_file()
             ]},
@@ -64,24 +89,16 @@ class StageTwoTests(unittest.TestCase):
         def model(messages, timeout):
             data = json.loads(messages[1]["content"])
             task = data["task"]
+            if role == "edge":
+                self.edge_tasks.extend(task["members"])
+                return json.dumps({"tool": "finish", "report": {"bindings": [], "notes": [], "function_coverage": {"status": "complete", "reason": "fixture body enumerated", "evidence": [{k: data["source"][ident][k] for k in ("path", "start", "end")}]}}})
             if role == "write":
                 if self.interrupt in task["members"]:
                     raise KeyboardInterrupt()
                 first = len(messages) == 2
                 if first:
                     self.writes.append(tuple(task["members"]))
-                proposals = []
-                first_callback_pass = "dispatch" in task["members"] and all(
-                    call["callee"] != "target_callback" for call in task["outgoing"].values())
-                if first_callback_pass:
-                    ref = {"path": "project/target/table.h", "start": 1, "end": 1}
-                    if first:
-                        return json.dumps({"tool": "read", "path": ref["path"], "start": 1, "count": 1})
-                    proposals.append({"caller": "dispatch", "callee": "target_callback",
-                                      "path": "project/target/dispatch.c", "line": 1, "column": 1,
-                                      "condition": "fixed table", "reason": "pointer initializer",
-                                      "evidence": [{"path": "project/target/dispatch.c", "start": 1, "end": 1}, ref]})
-                report = {"functions": [], "edge_proposals": proposals}
+                report = {"functions": [], "edge_proposals": []}
                 for function, source in data["source"].items():
                     evidence = [{key: source[key] for key in ("path", "start", "end")}]
                     report["functions"].append({
@@ -100,23 +117,25 @@ class StageTwoTests(unittest.TestCase):
                     })
             else:
                 self.audits.append((tuple(task["members"]), data["audit_calls"]))
+                self.review_tasks.append(task)
                 report = {
-                    "functions": [{"function_id": ident, "status": "approved", "reason": "fixture"}
-                                  for ident in task["members"]],
+                    "functions": [{"function_id": ident, "reason": "fixture",
+                                   "status": "conditional" if ident in self.body_obligations else "approved",
+                                   "open_obligations": self.body_obligations.get(ident, [])}
+                                  for ident in data["drafts"]],
                     "call_checks": [
-                        {"call_id": k, "status": ("unknown" if row["incomplete"] else
-                                                  "conflict" if row["call"]["callee"] in self.conflict
+                        {"call_id": k, "status": ("conflict" if row["call"]["callee"] in self.conflict else
+                                                  "unknown" if row["incomplete"]
                                                   else "compatible"), "reason": "fixture review"}
                         for k, row in data["audit_calls"].items()
                     ],
-                    "edge_reviews": [{"proposal_id": k, "accept": True, "reason": "verified fixture initializer"}
-                                     for k in data["edge_proposals"]],
+                    "edge_reviews": [],
                 }
             return json.dumps({"tool": "finish", "report": report})
         return model
 
-    def run_stage(self, **kwargs):
-        return run(stage1_result=self.input, output=self.output, model_factory=self.factory,
+    def run_stage(self, *, model_factory=None, **kwargs):
+        return run(stage1_result=self.input, output=self.output, model_factory=model_factory or self.factory,
                    max_revisions=0, **kwargs)
 
     def test_multi_caller_and_recursive_contracts(self):
@@ -127,11 +146,217 @@ class StageTwoTests(unittest.TestCase):
         self.prepare()
         result = self.run_stage()
         self.assertEqual(result["status"], "completed")
-        leaf = next(data for group, data in self.audits if group == ("leaf",))
-        self.assertEqual({row["requirement"]["condition"] for row in leaf.values()},
+        inbound = [row for _, audit in self.audits for row in audit.values()
+                   if row["call"]["callee"] == "leaf" and not row["incomplete"]]
+        self.assertEqual({row["requirement"]["condition"] for row in inbound},
                          {"scenario for entry", "scenario for other"})
-        self.assertIn(("a", "b"), self.writes)
+        self.assertTrue(any(set(row["functions"]) == {"a", "b"} for row in result["scope"]["components"]))
+        self.assertEqual(set(self.edge_tasks), {"entry", "other", "leaf", "a", "b"})
         self.assertTrue(result["functions"]["entry"]["draft"]["common_needs"])
+
+    def test_legal_writable_pointer_body_and_distinct_call_results(self):
+        self.source("write_value", "int write_value(int *p) { *p = 5; return 0; }")
+        self.source("entry", "int entry(int *p) { return write_value(p); }")
+        self.edge("entry", "write_value")
+        for argument, call_status, final, call_reason in (
+            ("&local", "compatible", "approved", "entry.c:1 passes its writable local"),
+            ("p", "unknown", "conditional", "entry.c:1 has no evidence of writable storage for p"),
+            ("0", "conflict", "blocked", "entry.c:1 passes null, violating writable.Require"),
+        ):
+            with self.subTest(argument=argument):
+                source = self.project / "target/entry.c"
+                source.write_text(f"int entry(int *p) {{ int local; return write_value({argument}); }}\n")
+                self.prepare(["entry"])
+                self.output = self.root / call_status
+
+                def factory(role, ident):
+                    original = self.factory(role, ident)
+
+                    def model(messages, timeout):
+                        data = json.loads(messages[1]["content"])
+                        response = json.loads(original(messages, timeout))
+                        if role == "write" and ident == "write_value":
+                            draft, = response["report"]["functions"]
+                            draft["cases"] = [{"name": "writable", "with": "p",
+                                               "require": "p points to a writable int",
+                                               "ensure": "*p is 5 and the return value is 0"}]
+                        if data["task"]["kind"] == "compare_call":
+                            audit, = data["audit_calls"].values()
+                            self.assertEqual(audit["callee_cases"][0]["name"], "writable")
+                            caller = data["source"]["entry"]
+                            self.assertIn(f"write_value({argument})", caller["text"])
+                            check, = response["report"]["call_checks"]
+                            local = {"compatible": "unconditional", "unknown": "insufficient",
+                                     "conflict": "conflict"}[call_status]
+                            check.update(status=call_status, reason=call_reason, local_match={
+                                "status": local, "gaps": [call_reason] if local == "insufficient" else [],
+                                "cases": [{"case": "writable", "entry": call_reason,
+                                           "exit": "return zero follows when the write is legal",
+                                           "obligations": [],
+                                           "evidence": [{"path": caller["path"], "start": 1, "end": 1}]}],
+                            })
+                        return json.dumps(response)
+                    return model
+
+                result = self.run_stage(model_factory=factory)
+                record = result["functions"]["write_value"]
+                self.assertEqual(record["status"], final)
+                self.assertEqual(record["body_review"], {"status": "approved", "reason": "fixture",
+                                                        "open_obligations": []})
+                check, = record["call_checks"].values()
+                self.assertEqual((check["status"], check["reason"]), (call_status, call_reason))
+                self.assertEqual(check["local_match"]["status"],
+                                 {"compatible": "unconditional", "unknown": "insufficient",
+                                  "conflict": "conflict"}[call_status])
+
+    def test_local_match_tracks_prior_provider_and_refreshes_only_consumers(self):
+        self.source("entry", "int entry(void) {\n int resource = allocate();\n"
+                    " maybe_invalidate(resource);\n initialize(resource);\n return later();\n}")
+        for name in ("allocate", "maybe_invalidate", "initialize", "later"):
+            self.source(name, f"int {name}(void) {{ return 0; }}")
+        for line, callee in enumerate(("allocate", "maybe_invalidate", "initialize", "later"), 2):
+            self.edge("entry", callee)
+            self.edges[f"entry-{callee}"]["callsites"][0]["line"] = line
+        self.prepare(["entry"])
+        refreshes = []
+
+        def factory(role, ident):
+            original = self.factory(role, ident)
+
+            def model(messages, timeout):
+                data = json.loads(messages[1]["content"])
+                response = json.loads(original(messages, timeout))
+                if role != "review":
+                    return json.dumps(response)
+                for check in response["report"]["call_checks"]:
+                    audit = data["audit_calls"][check["call_id"]]
+                    call = audit["call"]
+                    if data["task"]["kind"] == "compare_call":
+                        refreshes.append(call["callee"])
+                    if call["callee"] != "initialize":
+                        continue
+                    prior, provider = next((key, data["prior_call_material"][key]) for key in audit["prior_calls"]
+                                           if data["prior_call_material"][key]["call"]["callee"] == "allocate")
+                    path = call["location"]["path"]
+                    if audit["incomplete"] or not provider["cases"]:
+                        check.update(status="unknown", local_match={"status": "insufficient", "cases": [],
+                                     "gaps": ["allocator or initializer contract awaits review"], "gap_calls": [prior]})
+                        continue
+                    case = {"case": "default", "entry": "reachable path provides input",
+                            "exit": "return supports caller need",
+                            "obligations": [{"call_id": prior, "case": "default", "guarantee": "fixture"}],
+                            "evidence": [{"path": path, "start": 2, "end": 4}]}
+                    check.update(status="unknown", local_match={"status": "conditional", "cases": [case], "gaps": []})
+                return json.dumps(response)
+            return model
+
+        result = self.run_stage(model_factory=factory)
+        self.assertIn("initialize", refreshes)
+        rows = result["functions"]
+        check, = rows["initialize"]["call_checks"].values()
+        self.assertEqual(check["local_match"]["status"], "conditional")
+        self.assertEqual(rows["initialize"]["body_review"]["status"], "approved")
+        result["function_records"]["allocate"]["body_review"]["reason"] = "changed provider evidence"
+        (self.output / "stage2.json").write_text(json.dumps(result))
+        self.writes.clear()
+        refreshes.clear()
+        updated = self.run_stage(resume=True, model_factory=factory)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(set(refreshes), {"allocate", "initialize"})
+        self.assertEqual(updated["functions"]["later"], rows["later"])
+        refreshed, = updated["functions"]["initialize"]["call_checks"].values()
+        self.assertNotEqual(refreshed["local_match_binding"], check["local_match_binding"])
+
+        updated["function_records"]["maybe_invalidate"]["body_review"]["reason"] = "changed potential invalidator"
+        (self.output / "stage2.json").write_text(json.dumps(updated))
+        refreshes.clear()
+        invalidated = self.run_stage(resume=True, model_factory=factory)
+        self.assertEqual(set(refreshes), {"maybe_invalidate", "initialize"})
+        self.assertEqual(invalidated["functions"]["later"], rows["later"])
+        refreshes.clear()
+        self.run_stage(resume=True, model_factory=factory)
+        self.assertEqual(refreshes, [])
+
+    def test_path_local_obligation_survives_compatible_call_until_contract_review(self):
+        self.source("entry", "char *entry(char *p) { return render(p, 0); }")
+        self.source("render", "char *render(char *old, const char *fmt) {\n"
+                    "    if (!fmt) return old;\n"
+                    "    char *small = resize(old);\n"
+                    "    return small ? small : old;\n}")
+        self.source("resize", "char *resize(char *old);", "proven", False)
+        self.edge("entry", "render")
+        self.edge("render", "resize")
+        self.prepare(["entry"])
+        obligation = {"case": "with format", "guarantee": "old remains live on shrink failure",
+                      "missing": "an applicable resize failure guarantee"}
+
+        def factory(role, ident):
+            original = self.factory(role, ident)
+
+            def model(messages, timeout):
+                data = json.loads(messages[1]["content"])
+                response = json.loads(original(messages, timeout))
+                if ident == "render" and role != "edge" and response["report"]["functions"]:
+                    row, = response["report"]["functions"]
+                    if role == "write":
+                        row["cases"] = [
+                            {"name": "no format", "with": "old", "require": "fmt == 0", "ensure": "returns old"},
+                            {"name": "with format", "with": "old", "require": "fmt != 0",
+                             "ensure": "returns a live buffer even after shrink failure"},
+                        ]
+                    else:
+                        checks = response["report"]["call_checks"]
+                        for check in checks:
+                            call = data["audit_calls"][check["call_id"]]["call"]
+                            if call["callee"] == "render":
+                                check.update(reason="entry.c:1 passes null fmt and skips resize")
+                        if "resize" not in data["reuse_contracts"]:
+                            row.update(status="conditional", open_obligations=[obligation])
+                        else:
+                            self.assertIn("keeps old live", data["reuse_contracts"]["resize"]["text"])
+                return json.dumps(response)
+            return model
+
+        first = self.run_stage(model_factory=factory)
+        row = first["functions"]["render"]
+        call = next(check for key, check in row["call_checks"].items()
+                    if first["calls"][key]["callee"] == "render")
+        self.assertEqual(call["status"], "compatible")
+        self.assertEqual(row["status"], "conditional")
+        self.assertEqual(row["body_review"]["open_obligations"], [obligation])
+
+        contract = self.root / "resize.txt"
+        contract.write_text("The configured resize keeps old live when it returns null.\n")
+        mapping = self.root / "contracts.json"
+        mapping.write_text(json.dumps({"resize": {"path": contract.name, "start": 1, "end": 1}}))
+        with self.assertRaisesRegex(ValueError, "use a new run directory"):
+            self.run_stage(model_factory=factory, reuse_contracts=mapping, resume=True)
+        self.output = self.root / "with-contract"
+        second = self.run_stage(model_factory=factory, reuse_contracts=mapping)
+        reviewed = second["functions"]["render"]
+        self.assertEqual(reviewed["status"], "approved")
+        self.assertEqual(reviewed["body_review"]["status"], "approved")
+        self.assertEqual(reviewed["body_review"]["open_obligations"], [])
+        self.assertTrue(all(check["status"] == "compatible" for check in reviewed["call_checks"].values()))
+
+    def test_body_review_validation_checks_obligations_against_current_cases(self):
+        task = {"members": ["f"]}
+        drafts = {"f": {"cases": [{"name": "reachable case"}]}}
+        obligation = {"case": "reachable case", "guarantee": "resource remains live", "missing": "contract"}
+        for status, obligations, error in (
+            ("approved", [obligation], "approved body"),
+            ("conditional", [], "conditional body"),
+            ("conditional", [{**obligation, "case": "obsolete case"}], "draft case"),
+            ("conditional", [{**obligation, "guarantee": " "}], "guarantee must"),
+            ("conditional", [{**obligation, "missing": None}], "missing must"),
+            ("conditional", [{**obligation, "evidence": "extra"}], "requires exactly"),
+        ):
+            with self.subTest(status=status, obligations=obligations):
+                row = {"function_id": "f", "status": status, "reason": "fixture",
+                       "open_obligations": obligations}
+                report = {"functions": [row], "call_checks": [], "edge_reviews": []}
+                with self.assertRaisesRegex(ValueError, error):
+                    validate_review(report, task, drafts, {}, {})
 
     def test_recursive_member_batches_resume_at_exact_count_and_review_both_endpoints(self):
         for ident in ("entry", "a", "b", "c", "d", "e", "tail"):
@@ -139,11 +364,14 @@ class StageTwoTests(unittest.TestCase):
         for caller, callee in [("entry", "a"), ("a", "b"), ("b", "c"), ("c", "d"),
                                ("d", "e"), ("e", "a"), ("e", "tail")]:
             self.edge(caller, callee)
+        obligation = {"case": "default", "guarantee": "resource lifetime",
+                      "missing": "allocator contract for this build"}
+        self.body_obligations["c"] = [obligation]
         self.prepare(["entry"])
         first = self.run_stage(stop_after_functions=4, member_batch_size=2)
-        self.assertEqual(self.writes, [("entry",), ("a", "b"), ("c",)])
+        self.assertEqual(self.writes, [("entry",), ("a",), ("b",), ("c",)])
         self.assertEqual(set(first["functions"]), {"entry", "a", "b", "c"})
-        self.assertEqual(first["status"], "in_progress")
+        self.assertEqual(first["status"], "partial")
         self.assertTrue(any(set(row["functions"]) == {"a", "b", "c", "d", "e"}
                             for row in first["scope"]["components"]))
         calls = {(row["caller"], row["callee"]): key for key, row in first["calls"].items()}
@@ -155,61 +383,110 @@ class StageTwoTests(unittest.TestCase):
 
         self.writes.clear()
         later = self.run_stage(resume=True, stop_after_functions=6)
-        self.assertEqual(self.writes, [("d", "e")])
+        self.assertEqual(self.writes, [("d",), ("e",)])
         self.assertEqual(len(later["functions"]), 6)
         self.assertEqual(later["functions"]["entry"], first["functions"]["entry"])
         self.assertEqual(later["functions"]["a"]["status"], "approved")
         for ident, check in [("c", forward), ("d", forward), ("e", backward), ("a", backward)]:
             self.assertEqual(later["functions"][ident]["call_checks"][check]["status"], "compatible")
+        self.assertEqual(later["functions"]["c"]["body_review"], first["functions"]["c"]["body_review"])
+        self.assertEqual(later["functions"]["c"]["body_review"]["open_obligations"], [obligation])
+        self.assertEqual(later["functions"]["c"]["status"], "conditional")
 
         self.writes.clear()
         result = self.run_stage(resume=True)
         self.assertEqual(self.writes, [("tail",)])
-        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["status"], "partial")
 
-    def test_revisions_only_rewrite_rejected_functions_and_recheck_adjacent_calls(self):
+    def test_recursive_call_waits_for_second_endpoint_and_conflict_is_reported_on_resume(self):
+        self.source("a", "int a(int depth) { return depth ? b(0, depth - 1) : 0; }")
+        self.source("b", "int b(int *p, int depth) { *p = 1; return a(depth); }")
+        self.edge("a", "b")
+        self.edge("b", "a")
+        self.prepare(["a"])
+        self.conflict.add("b")
+        first = self.run_stage(member_batch_size=1, stop_after_functions=1)
+        a = first["functions"]["a"]
+        call_id = next(key for key, call in first["calls"].items() if call["callee"] == "b")
+        self.assertFalse(any(call_id in audit for _, audit in self.audits))
+        self.assertEqual(a["body_review"]["status"], "approved")
+        self.assertEqual(a["status"], "conditional")
+        self.assertEqual(a["call_checks"][call_id]["status"], "unknown")
+
+        result = self.run_stage(resume=True)
+        for ident in ("a", "b"):
+            with self.subTest(ident=ident):
+                row = result["functions"][ident]
+                self.assertEqual(row["body_review"]["status"], "approved")
+                self.assertEqual(row["status"], "blocked")
+                self.assertEqual(row["call_checks"][call_id]["status"], "conflict")
+
+    def test_recursive_checks_are_refreshed_when_bound_peer_changes(self):
+        self.source("a", "int a(int depth) { return depth ? b(depth - 1) : 0; }")
+        self.source("b", "int b(int depth) { return depth ? a(depth - 1) : 0; }")
+        self.edge("a", "b")
+        self.edge("b", "a")
+        self.prepare(["a"])
+        result = self.run_stage()
+        call_id = next(key for key, call in result["calls"].items() if call["callee"] == "b")
+        result["function_records"]["b"]["draft"]["cases"][0]["require"] = "amended input clause"
+        (self.output / "stage2.json").write_text(json.dumps(result))
+        self.conflict.add("b")
+        updated = self.run_stage(resume=True)
+        for ident in ("a", "b"):
+            self.assertEqual(updated["functions"][ident]["body_review"]["status"], "approved")
+            self.assertEqual(updated["functions"][ident]["call_checks"][call_id]["status"], "conflict")
+
+    def test_recursive_budget_block_records_reason_without_body_review(self):
+        for caller, callee in [("a", "b"), ("b", "a")]:
+            self.source(caller, f"int {caller}(void) {{ return {callee}(); }}")
+            self.edge(caller, callee)
+        self.prepare(["a"])
+
+        def factory(role, ident):
+            if role == "review" and ident == "a":
+                return lambda messages, timeout: " " * 100_001
+            return self.factory(role, ident)
+
+        result = self.run_stage(model_factory=factory, member_batch_size=1)
+        blocked = result["functions"]["a"]
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIn("context budget", blocked["reason"])
+        self.assertIsNone(blocked["draft"])
+        self.assertNotIn("body_review", blocked)
+        self.assertEqual(result["functions"]["b"]["body_review"]["status"], "approved")
+        self.assertEqual(self.run_stage(resume=True), result)
+
+    def test_revisions_only_rewrite_the_rejected_body(self):
         for name, target in (("a", "b"), ("b", "c"), ("c", "a")):
             self.source(name, f"int {name}(void) {{ return {target}(); }}")
             self.edge(name, target)
         self.prepare(["a"])
-        writes, audits, originals = [], [], {}
+        obligation = {"case": "default", "guarantee": "resource is returned", "missing": "source evidence"}
 
         def factory(role, ident):
             original = self.factory(role, ident)
 
             def model(messages, timeout):
                 data = json.loads(messages[1]["content"])
-                task = data["task"]
-                report = json.loads(original(messages, timeout))["report"]
-                if role == "write":
-                    writes.append(set(task["members"]))
-                    for draft in report["functions"]:
-                        key = draft["function_id"]
-                        if len(writes) == 1:
-                            originals[key] = dict(draft)
-                        else:
-                            self.assertEqual(data["previous_drafts"], {key: originals[key]})
-                            self.assertIn(key, data["previous_review"]["functions"])
-                            self.assertIn("a", task["peer_contracts"])
-                            draft["purpose"] = "revised " + key
-                else:
-                    pairs = {k: (v["call"]["caller"], v["call"]["callee"])
-                             for k, v in data["audit_calls"].items()}
-                    audits.append(set(pairs.values()))
-                    for row in report["functions"]:
-                        if len(audits) == 1 and row["function_id"] == "b":
-                            row.update(status="blocked", reason="missing a case")
-                    conflict = {1: ("a", "b"), 2: ("b", "c")}.get(len(audits))
-                    for row in report["call_checks"]:
-                        if pairs[row["call_id"]] == conflict:
-                            row.update(status="conflict", reason="precondition mismatch")
-                return json.dumps({"tool": "finish", "report": report})
+                response = json.loads(original(messages, timeout))
+                kind = data["task"]["kind"]
+                if kind == "review_body" and ident == "b" and data["drafts"]["b"]["purpose"] == "fixture":
+                    row, = response["report"]["functions"]
+                    row.update(status="blocked", reason="missing a case", open_obligations=[obligation])
+                if kind == "revise_body":
+                    self.assertEqual(ident, "b")
+                    self.assertEqual(data["findings"]["open_obligations"], [obligation])
+                    draft, = response["report"]["functions"]
+                    draft["purpose"] = "revised body"
+                return json.dumps(response)
             return model
 
         result = run(stage1_result=self.input, output=self.output, model_factory=factory, max_revisions=1)
-        self.assertEqual(writes, [{"a", "b", "c"}, {"b"}, {"c"}])
-        self.assertEqual(audits[1:], [{("a", "b"), ("b", "c")}, {("b", "c"), ("c", "a")}])
-        self.assertEqual(result["functions"]["a"]["draft"], originals["a"])
+        self.assertEqual(self.writes, [("a",), ("b",), ("b",), ("c",)])
+        self.assertEqual(result["functions"]["a"]["draft"]["purpose"], "fixture")
+        self.assertEqual(result["functions"]["b"]["draft"]["purpose"], "revised body")
+        self.assertEqual(result["functions"]["b"]["body_review"]["open_obligations"], [])
         self.assertEqual(result["status"], "completed")
 
     def test_reuse_conflict_keeps_independent_result(self):
@@ -226,94 +503,24 @@ class StageTwoTests(unittest.TestCase):
         result = self.run_stage(reuse_contracts=declaration)
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["functions"]["entry"]["status"], "blocked")
+        self.assertEqual(result["functions"]["entry"]["body_review"]["status"], "approved")
         self.assertEqual(result["functions"]["independent"]["status"], "approved")
 
-    def test_reviewed_named_call_uses_id_from_read_and_reschedules(self):
-        self.check_reviewed_named_call(ambiguous=True)
+    def test_legacy_checkpoint_is_readable_and_preserved_on_resume_attempt(self):
+        from stage3.evidence import load_evidence
 
-    def test_unique_reviewed_named_target_replaces_gap(self):
-        self.check_reviewed_named_call(ambiguous=False)
-
-    def check_reviewed_named_call(self, ambiguous):
-        self.source("entry", "int entry(void) { return helper(); }")
-        for key in ("fn-local", "fn-other"):
-            name = "helper" if ambiguous or key == "fn-local" else "other"
-            self.source(key, f"int {name}(void) {{ return 0; }}")
-            self.nodes[key].update(name=name, symbol=name)
-        self.gaps.append({"caller": "entry", "location": {"path": "entry.c", "line": 1, "column": 26},
-                          "name": "helper", "reason": "unconfirmed_call_target", "candidate_ids": []})
+        self.source("entry", "int entry(void) { return 0; }")
         self.prepare(["entry"])
-
-        def factory(role, ident):
-            original = self.factory(role, ident)
-
-            def model(messages, timeout):
-                data = json.loads(messages[1]["content"])
-                outgoing = data["task"]["outgoing"].values()
-                propose = role == "write" and ident == "entry" and not any(c["callee"] for c in outgoing)
-                if propose and len(messages) == 2:
-                    return json.dumps({"tool": "read", "path": "project/target/fn-local.c", "start": 1, "count": 1})
-                response = json.loads(original(messages, timeout))
-                report = response["report"]
-                if propose:
-                    read = json.loads(messages[-1]["content"])
-                    definition, = read["definitions"]
-                    self.assertEqual(definition["name"], "helper")
-                    report["edge_proposals"].append({
-                        "caller": ident, "callee": definition["function_id"],
-                        "path": "project/target/entry.c", "line": 1, "column": 26,
-                        "condition": "when reached", "reason": "fixture direct call",
-                        "evidence": [{"path": path, "start": 1, "end": 1}
-                                     for path in ("project/target/entry.c", read["path"])]})
-                if role == "review":
-                    for row in report["call_checks"]:
-                        row["status"] = "compatible"
-                return json.dumps(response)
-            return model
-
-        result = run(stage1_result=self.input, output=self.output, model_factory=factory)
-        self.assertEqual(set(result["functions"]), {"entry", "fn-local"})
-        self.assertEqual(len(result["accepted_edges"]), 1)
-        if not ambiguous:
-            self.assertEqual(result["status"], "completed")
-            self.assertEqual(result["analysis_gaps"], [])
-            call, = result["calls"].values()
-            self.assertEqual(call["detail"]["source_kind"], "direct")
-            self.assertEqual(call["detail"]["resolved_stage1_gap"], self.gaps[0])
-            self.assertEqual(json.loads(self.input.read_text())["graph"]["analysis_gaps"], self.gaps)
-            return
-        self.assertEqual(result["functions"]["entry"]["status"], "conditional")
-        unresolved, = result["functions"]["entry"]["call_checks"].values()
-        self.assertEqual((unresolved["status"], unresolved["reviewed_status"]), ("unknown", "compatible"))
-
-    def test_resume_rebuilds_supplemented_scope(self):
-        self.source("entry", "int entry(void) { return dispatch(); }")
-        self.source("dispatch", "int dispatch(void) { return ops->run(); }")
-        self.source("target_callback", "int target_callback(void) { return tail(); }")
-        self.source("tail", "int tail(void) { return 0; }")
-        (self.project / "target/table.h").write_text("fixed_ops = {.run=target_callback};\n")
-        self.edge("entry", "dispatch")
-        self.edge("target_callback", "tail")
-        self.gaps.append({"caller": "dispatch", "location": {"path": "dispatch.c", "line": 1, "column": 1},
-                          "reason": "unresolved_indirect_call"})
-        self.prepare(["entry"])
-        self.interrupt = "target_callback"
-        with self.assertRaises(KeyboardInterrupt):
-            self.run_stage()
-        saved = json.loads((self.output / "stage2.json").read_text())
-        self.assertIn("entry", saved["functions"])
-        self.assertEqual(len(saved["accepted_edges"]), 1)
-        self.assertEqual(set(saved["scope"]["function_ids"]), {"entry", "dispatch", "target_callback", "tail"})
-        completed = set(saved["functions"])
-        self.interrupt = None
-        self.writes.clear()
-        result = self.run_stage(resume=True)
-        self.assertEqual(result["status"], "partial")
-        self.assertEqual(set(result["functions"]), {"entry", "dispatch", "target_callback", "tail"})
-        self.assertTrue(result["analysis_gaps"])
-        self.assertFalse(completed & {ident for group in self.writes for ident in group})
-        old_input = json.loads(self.input.read_text())
-        self.assertEqual(set(old_input["scope"]["function_ids"]), {"entry", "dispatch"})
+        self.output.mkdir()
+        file = self.output / "stage2.json"
+        legacy = {"schema_version": 1, "stage1_result": str(self.input), "functions": {}, "calls": {},
+                  "external_materials": {}, "identity": {"stage1_sha256": sha256(self.input)}}
+        original = json.dumps(legacy)
+        file.write_text(original)
+        self.assertEqual(load_evidence(file).stage2, legacy)
+        with self.assertRaisesRegex(ValueError, "use a new run directory"):
+            self.run_stage(resume=True)
+        self.assertEqual(file.read_text(), original)
 
     @unittest.skipUnless(os.environ.get("LST_RUN_GRAPH_TESTS") == "1", "requires pinned graph backend")
     def test_real_stage1_handoff_for_entries(self):

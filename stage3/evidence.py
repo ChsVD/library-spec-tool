@@ -66,11 +66,16 @@ class Evidence:
             if alias.startswith("project/"):
                 raise ValueError(f"external material shadows a stage-one snapshot path: {alias}")
             prefix = _relative_path(alias).parts[0]
-            kind = {"background": "background", "contracts": "reuse_contract"}.get(prefix, "stage2_evidence")
+            kind = {"background": "background", "contracts": "reuse_contract",
+                    "requirements": "top_level"}.get(prefix, "stage2_evidence")
             path = stage1_root / record["path"]
             self._register(alias, path, record["sha256"], kind)
+            if kind == "top_level":
+                self._top_level.append(alias)
         if top_level_spec is not None:
-            self._top_level.append(self._add_input("top_level", 0, top_level_spec))
+            supplied = Path(top_level_spec).resolve(strict=True)
+            if all(self._materials[alias].resolve() != supplied for alias in self._top_level):
+                self._top_level.append(self._add_input("top_level", 0, supplied))
         for number, path in enumerate(background):
             path = Path(path).resolve(strict=True)
             if path.is_dir():
@@ -328,6 +333,11 @@ class Evidence:
         add(self._alias(node, location["path"]), location["line"], location["end_line"], kind="function_source")
         for citation in [*need["original"].get("evidence", []), *draft.get("evidence", [])]:
             add(citation["path"], citation["start"], citation["end"])
+        gaps = [row for row in self.stage2.get("analysis_gaps", []) if row["caller"] == function_id]
+        for gap in gaps:
+            if gap.get("gap_id"):
+                for ref in gap.get("evidence", []):
+                    add(ref["path"], ref["start"], ref["end"])
         for alias in [*self._top_level, *self._supplemental]:
             lines = read(alias)
             if lines:
@@ -385,6 +395,6 @@ class Evidence:
             "compile_commands": self.source_catalog.get(self._source_ids.get(database_alias)),
             "calls": calls, "related_functions": related_functions, "reuse_contracts": reuse_contracts,
             "sources": list(delivered.values()), "read_errors": read_errors,
-            "analysis_gaps": [row for row in self.stage2.get("analysis_gaps", []) if row["caller"] == function_id],
+            "analysis_gaps": gaps,
             "analysis_translation_failures": self.stage2.get("analysis_translation_failures", []),
         }
