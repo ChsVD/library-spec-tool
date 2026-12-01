@@ -1,20 +1,21 @@
 """Generate and independently review public proof material from a Stage 2 handoff."""
 
 import argparse
-from hashlib import sha256
 import json
 from pathlib import Path
 import sys
+
+from stage1.result import load_stage1
+from stage2.result import read_stage2
 
 from .offline import commit_review, import_needs, stage2_summary
 from .references import ReferenceIndex
 
 
 def run(stage2_path, reference, fixture):
-    stage2_data = stage2_path.read_bytes()
-    stage2 = json.loads(stage2_data)
+    stage2, stage2_hash = read_stage2(stage2_path)
     needs = import_needs(stage2)
-    stage1 = json.loads(Path(stage2["stage1_result"]).read_bytes())
+    stage1 = load_stage1(Path(stage2["stage1_result"]))
     nodes = stage1["graph"]["nodes"]
     need, = (n for n in needs if n["ordinal"] == fixture["ordinal"]
              and nodes[n["function_id"]]["name"] == fixture["function"])
@@ -41,7 +42,7 @@ def run(stage2_path, reference, fixture):
     return {
         "schema_version": 1, "mode": "offline_fixed_review_fixture", "need": need,
         "stage2": stage2_summary(stage2, needs),
-        "identity": {"stage2_sha256": sha256(stage2_data).hexdigest(), "reference_sha256": index.digest},
+        "identity": {"stage2_sha256": stage2_hash, "reference_sha256": index.digest},
         "index": {"path": str(reference), "declarations": len(index.entries),
                   "parsed_entailments": sum(e["structure"] is not None for e in index.entries.values())},
         "searches": searches, "delivered": delivered, "review": review,

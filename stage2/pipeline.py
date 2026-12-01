@@ -14,13 +14,15 @@ import threading
 import time
 
 from stage1.inputs import sha256
+from stage1.result import read_stage1
 
 from . import discovery, roles
 from .builtins import BuiltinContracts
 from .graph import WorkGraph
 from .inputs import Materials, digest
+from .result import CHECKPOINT_VERSION, RESULT_VERSION, read_stage2
 
-VERSION = 1
+VERSION = CHECKPOINT_VERSION
 DEFAULT_CONTRACTS = Path(__file__).resolve().parents[1] / "stage2" / "contracts"
 FIRST = {"discover", "write"}
 
@@ -231,21 +233,23 @@ def commit(state, graph, materials, task, result, budget, max_revisions):
             row["spent_seconds"] = budget
             row["first_draft_expired"] = True
     elif kind == "write":
-        row.update(draft=value, builtin=result["builtin"], candidate=value["spec"], status="review_ready")
+        row.update(value, spec_version=digest(value["spec"]), builtin=result["builtin"], status="review_ready")
     elif kind == "revise":
         row["revisions"] += 1
         if "cannot_revise" in value:
             row.update(status="conditional", reason=value["cannot_revise"])
-        elif value["spec"] == row["candidate"]:
+        elif value["spec"] == row["spec"]:
             row.update(status="conditional", reason="修订未改变候选。 " + row["review"]["reason"])
         else:
-            row["candidate"] = value["spec"]
-            row["status"] = "review_ready"
+            previous = row.setdefault("previous_specs", {})
+            previous[row["spec_version"]] = row["spec"]
+            version = digest(value["spec"])
+            previous.pop(version, None)
+            row.update(spec=value["spec"], spec_version=version, status="review_ready")
     elif kind == "review":
-        row["review"] = value
-        row["reason"] = value["reason"]
+        row.update(review=value, review_spec_version=row["spec_version"], reason=value["reason"])
         if value["status"] == "revise":
-            row.setdefault("rejected", []).append({"spec": row["candidate"], "review": value})
+            row.setdefault("rejected", []).append({"spec_version": row["spec_version"], "review": value})
             row["status"] = "revise_ready" if row["revisions"] < max_revisions else "conditional"
         else:
             row["status"] = value["status"]
@@ -263,27 +267,16 @@ def project(state, graph, materials):
         missing[row["caller"]].append(row.get("gap_id") or "gap-" + digest(row)[:24])
     for call_id, row in graph.calls.items():
         if row["kind"] == "internal" and row["caller"] in records and row["callee"] in records:
-            if "draft" not in records[row["caller"]]:
+            if "spec" not in records[row["caller"]]:
                 missing[row["callee"]].append(call_id)
         elif row["kind"] == "reuse" and row["caller"] in records and row["callee"] not in materials.contracts:
             missing[row["caller"]].append(call_id)
     result = {}
     for ident, row in records.items():
-        current = row.get("candidate")
-        spec = None
-        if current:
-            spec = {"purpose": current["post_condition"], "symbols": current["signature"],
-                    "cases": [{"name": "default", "with": current["signature"], "require": current["pre_condition"],
-                               "ensure": current["post_condition"]}], "assumptions": [], "uncovered": [],
-                    "evidence": row["draft"]["evidence"], "common_needs": row["draft"]["common_needs"],
-                    "call_requirements": [{"call_id": call_id,
-                                           **{k: supply[k] for k in ("condition", "available", "needed")}}
-                                          for supply in row["draft"]["supplies"] for call_id in supply["call_ids"]]}
         status = row.get("status", "pending")
         result[ident] = {
             "status": "pending" if status.endswith("_ready") else status,
-            "reason": row.get("reason", "等待函数规约交付。"), "draft": spec, "spec": current,
-            "supplies": row.get("draft", {}).get("supplies", []),
+            "reason": row.get("reason", "等待函数规约交付。"),
             "body_review": row.get("review"), "function_coverage": row.get("discovery", {}).get("function_coverage"),
             "unverified_dependencies": list(dict.fromkeys(missing[ident])),
         }
@@ -308,14 +301,12 @@ def run(*, stage1_result, output, model_factory, background=(), top_level_spec=(
     output = Path(output).resolve()
     if output.is_relative_to(source.parent):
         raise ValueError("output must be outside the stage-one directory")
-    stage1 = json.loads(source.read_text(encoding="utf-8"))
-    if stage1.get("schema_version") != 1 or stage1.get("status") not in ("analysis_completed", "partial_analysis"):
-        raise ValueError("expected a completed stage-one result")
+    stage1, stage1_hash = read_stage1(source)
     materials = Materials(source, stage1, output, background, top_level_spec, reuse_contracts)
     store_path = Path(contract_store_root or DEFAULT_CONTRACTS).resolve()
     store = BuiltinContracts(store_path)
     identity = {
-        "stage1_sha256": sha256(source), "materials_sha256": digest(materials.digests),
+        "stage1_sha256": stage1_hash, "materials_sha256": digest(materials.digests),
         "material_paths": digest({key: str(value) for key, value in materials.paths.items()}),
         "reuse_contracts": materials.contracts, "model": model_identity, "contract_store": str(store_path),
         "rules_sha256": digest({path.name: sha256(path) for path in Path(__file__).parent.glob("*.py")}),
@@ -343,14 +334,14 @@ def run(*, stage1_result, output, model_factory, background=(), top_level_spec=(
             raise ValueError("another stage-two process is writing this run") from exc
         path = output / "stage2.json"
         if resume:
-            state = json.loads(path.read_text(encoding="utf-8"))
-            if state.get("implementation") != "stage2" or state.get("checkpoint_version") != VERSION or state.get(
-                    "identity") != identity:
+            state, _ = read_stage2(path)
+            if (state["schema_version"] != RESULT_VERSION or state.get("implementation") != "stage2"
+                    or state.get("checkpoint_version") != VERSION or state.get("identity") != identity):
                 raise ValueError("checkpoint inputs or rules differ; use a new output directory")
         else:
             if any(output.iterdir()):
                 raise ValueError("new output directory must be empty or absent")
-            state = {"schema_version": 1, "checkpoint_version": VERSION, "implementation": "stage2",
+            state = {"schema_version": RESULT_VERSION, "checkpoint_version": VERSION, "implementation": "stage2",
                      "stage1_result": str(source), "identity": identity, "formal_call_validation": "not_run",
                      "records": {}, "run": {"phase": "discovery", "events": [], "inflight": []}}
         records, run_state = state["records"], state["run"]

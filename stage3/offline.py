@@ -4,6 +4,8 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 
+from stage2.result import function_draft
+
 
 def call_check_entries(stage2):
     """Read the call-indexed handoff or the older per-function checks."""
@@ -28,7 +30,7 @@ def import_needs(stage2):
         checks[call_id].append({"saved_by": owner, "check": check})
     result = []
     for function_id, function in stage2["functions"].items():
-        draft = function.get("draft")
+        draft = function_draft(stage2, function_id)
         if draft is None:
             continue
         calls = []

@@ -138,8 +138,7 @@ def upstream(incoming, records):
         caller = records.get(site["caller"])
         if caller is None:
             continue
-        draft = caller.get("draft")
-        supply = next((item for item in draft["supplies"] if key in item["call_ids"]), None) if draft else None
+        supply = next((item for item in caller.get("supplies", ()) if key in item["call_ids"]), None)
         rows[key] = {"caller": site["caller"], "location": site["location"], "supply": None,
                      "caller_review": caller.get("review", {}).get("status")}
         if supply:
@@ -231,10 +230,10 @@ def execute(task, graph, records, materials, builtin, factory, *, timeout, max_c
         validator = lambda report, delivered: write_report(report, delivered, packet["required_call_ids"])
     elif kind == "revise":
         prompt, role, validator = REVISE, "write", revise_report
-        packet.update(spec=record["candidate"], fixed_supplies=record["draft"]["supplies"], finding=record["review"])
+        packet.update(spec=record["spec"], fixed_supplies=record["supplies"], finding=record["review"])
     else:
         prompt, role = REVIEW, "review"
-        packet.update(spec=record["candidate"], fixed_supplies=record["draft"]["supplies"])
+        packet.update(spec=record["spec"], fixed_supplies=record["supplies"])
         validator = lambda report, delivered: review_report(report, delivered, packet["incoming"].keys() |
                                                              packet["outgoing"].keys())
     def read_config(action):

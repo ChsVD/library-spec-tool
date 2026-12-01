@@ -1,13 +1,14 @@
 """Read the Stage 2 handoff and locate source evidence within its bound inputs."""
 
 from collections import defaultdict
-from hashlib import sha256
 import json
 from pathlib import Path
 
 from stage1.inputs import sha256 as file_sha256
+from stage1.result import read_stage1
 from .reader import Reader
 from stage2.inputs import digest
+from stage2.result import function_draft, read_stage2
 
 from .offline import call_check_entries, unresolved_call_ids
 
@@ -23,21 +24,12 @@ class EvidenceUnavailable(MaterialReadError):
 def load_evidence(stage2_result, *, stage1_result=None, top_level_spec=None, background=()):
     """Load Stage 2 and verify the Stage 1 result against its recorded digest."""
     stage2_path = Path(stage2_result).resolve(strict=True)
-    stage2_bytes = stage2_path.read_bytes()
-    stage2 = json.loads(stage2_bytes)
-    if stage2.get("schema_version") != 1:
-        raise ValueError("expected a stage-two result with schema_version 1")
+    stage2, stage2_hash = read_stage2(stage2_path)
     stage1_path = Path(stage1_result) if stage1_result is not None else stage2_path.parent / stage2["stage1_result"]
     stage1_path = stage1_path.resolve(strict=True)
-    stage1_bytes = stage1_path.read_bytes()
-    stage1_hash = sha256(stage1_bytes).hexdigest()
-    if stage1_hash != stage2["identity"]["stage1_sha256"]:
-        raise ValueError("stage-one result does not match the stage-two handoff SHA-256")
-    stage1 = json.loads(stage1_bytes)
-    if stage1.get("schema_version") != 1 or stage1.get("status") not in ("analysis_completed", "partial_analysis"):
-        raise ValueError("expected a completed or partial stage-one result with schema_version 1")
+    stage1, stage1_hash = read_stage1(stage1_path, expected_sha256=stage2["identity"]["stage1_sha256"])
     return Evidence(
-        stage1_path.parent, stage1, stage2, stage1_hash, sha256(stage2_bytes).hexdigest(),
+        stage1_path.parent, stage1, stage2, stage1_hash, stage2_hash,
         top_level_spec, background,
     )
 
@@ -100,6 +92,7 @@ class Evidence:
                 "supplemental": self._supplemental,
             }),
         }
+        self._drafts = {ident: function_draft(stage2, ident) for ident in stage2["functions"]}
         self.needs, self.blocked_functions = self._build_needs()
 
     def _register(self, alias, path, expected, kind):
@@ -128,10 +121,10 @@ class Evidence:
             if check.get("call_id", call_id) != call_id:
                 raise ValueError(f"stage-two check disagrees with its call ID: {call_id}")
             checks[call_id].append({"saved_by": owner, "check": check})
-        for owner, function in functions.items():
+        for owner, draft in self._drafts.items():
             if owner not in self.nodes:
                 raise ValueError(f"stage-two function has no bound stage-one identity: {owner}")
-            for requirement in (function.get("draft") or {}).get("call_requirements", []):
+            for requirement in (draft or {}).get("call_requirements", []):
                 call_id = requirement["call_id"]
                 if call_id not in sites or sites[call_id]["caller"] != owner:
                     raise ValueError(f"stage-two call requirement has no matching caller: {call_id}")
@@ -150,7 +143,7 @@ class Evidence:
 
         needs, blocked = {}, []
         for function_id, function in functions.items():
-            draft = function.get("draft")
+            draft = self._drafts[function_id]
             calls = list(call_by_function[function_id].values())
             pending = function.get("unverified_dependencies", []) + unresolved_call_ids(calls)
             status = {"status": function["status"], "reason": function.get("reason"),
@@ -306,7 +299,7 @@ class Evidence:
         need = self.needs[need_id]
         function_id = need["function_id"]
         node = self.nodes[function_id]
-        draft = self.stage2["functions"][function_id]["draft"]
+        draft = self._drafts[function_id]
         delivered, lines_by_alias, read_errors = {}, {}, []
 
         def read(alias, start=None, end=None):
@@ -371,11 +364,12 @@ class Evidence:
             for other in (caller, callee):
                 related = self.stage2["functions"].get(other)
                 if related is not None and other != function_id and other not in related_functions:
+                    related_draft = self._drafts[other] or {}
                     related_functions[other] = {
                         "function": self.nodes[other],
                         **{key: related.get(key) for key in ("status", "reason", "unverified_dependencies")},
-                        "cases": (related.get("draft") or {}).get("cases", []),
-                        "assumptions": (related.get("draft") or {}).get("assumptions", []),
+                        "cases": related_draft.get("cases", []),
+                        "assumptions": related_draft.get("assumptions", []),
                     }
 
         compile_args = {}

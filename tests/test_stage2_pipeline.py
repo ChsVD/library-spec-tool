@@ -8,8 +8,13 @@ from unittest.mock import patch
 
 from stage1.graph import compute_scope
 from stage1.inputs import sha256
+from stage1.result import load_stage1, write_stage1
+from stage2.inputs import digest
 from stage2.pipeline import run
+from stage2.result import function_draft, read_stage2
+from stage3.__main__ import run as run_offline
 from stage3.evidence import load_evidence
+from stage3.offline import import_needs
 
 
 def finish(report):
@@ -89,6 +94,50 @@ class PipelineTests(unittest.TestCase):
     def run_stage(self, **options):
         return run(stage1_result=self.stage1, output=self.output, model_factory=self.factory, workers=1, **options)
 
+    def test_stages_two_and_three_accept_both_stage_one_formats(self):
+        self.define("entry", ["int entry(void) { return 0; }"])
+        units = [{"library": "target", "path": name} for name in ("a.c", "b.c")]
+        self.nodes["entry"]["translation_units"] = units
+        for unit in units:
+            (self.source / unit["path"]).write_text("/* compilation context fixture */\n")
+        self.snapshot()
+        logical = load_stage1(self.stage1)
+        database = self.source.parent / "compile_commands.json"
+        compilation = []
+        for unit, mode in zip(units, ("gnu11", "gnu17")):
+            path = self.source / unit["path"]
+            compilation.append({"file": str(path), "arguments": ["clang", "-std=" + mode, "-c", str(path)]})
+        database.write_text(json.dumps(compilation))
+        logical["provenance"]["snapshot_files"].append({"path": "compile_commands.json", "sha256": sha256(database)})
+        self.stage1.write_text(json.dumps(logical, indent=2))
+        compact = self.stage1.with_name("compact.json")
+        write_stage1(compact, logical)
+        self.common_need = "entry"
+        outputs = []
+
+        for path in (self.stage1, compact):
+            with self.subTest(path=path.name):
+                output = self.root / path.stem
+                self.events.clear()
+                state = run(stage1_result=path, output=output, model_factory=self.factory, workers=1)
+                self.assertEqual(state["identity"]["stage1_sha256"], sha256(path))
+                outputs.append({key: state[key] for key in ("functions", "scope", "calls")})
+                writer = next(packet for kind, _, packet in self.events if kind == "write")
+                profiles = writer["compile_arguments"]
+                self.assertEqual(profiles["profile_count"], 2)
+                self.assertEqual(profiles["translation_unit_count"], 2)
+                handoff = load_evidence(output / "stage2.json")
+                self.assertEqual(handoff.stage1["graph"]["nodes"]["entry"]["translation_units"], units)
+                need_id, = handoff.needs
+                evidence = handoff.for_need(need_id)
+                args = evidence["compile_arguments"]
+                self.assertIn("-std=gnu11", args["project/target/a.c"])
+                self.assertIn("-std=gnu17", args["project/target/b.c"])
+
+        self.assertEqual(*outputs)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            load_evidence(self.root / "compact/stage2.json", stage1_result=self.stage1)
+
     def test_frozen_graph_omits_confirmed_noncall_from_writer_and_preserves_neighbor(self):
         self.define("entry", ["void entry(void) {", "    HOOK(); cb();", "}"])
         self.snapshot()
@@ -130,7 +179,7 @@ class PipelineTests(unittest.TestCase):
                               [("left", "2"), ("left", "3"), ("right", "2")])
         self.assertEqual([item for item in kinds if item[0] == "revise"], [("revise", "bottom")])
         self.assertTrue(all(row["status"] == "approved" for row in state["functions"].values()))
-        self.assertEqual(state["functions"]["bottom"]["spec"]["post_condition"], "correct bytes")
+        self.assertEqual(state["records"]["bottom"]["spec"]["post_condition"], "correct bytes")
         self.assertNotIn("call_checks", state)
         stage3 = load_evidence(self.output / "stage2.json")
         need, = stage3.needs.values()
@@ -171,7 +220,137 @@ class PipelineTests(unittest.TestCase):
         result = self.run_stage(resume=True)
         self.assertNotIn("discover", [kind for kind, _, _ in self.events])
         self.assertEqual(recorded["run"]["graph_sha256"], result["run"]["graph_sha256"])
-        self.assertEqual(result["functions"]["entry"]["supplies"], recorded["records"]["entry"]["draft"]["supplies"])
+        self.assertEqual(result["records"]["entry"]["supplies"], recorded["records"]["entry"]["supplies"])
+
+    def test_revised_spec_and_fixed_supplies_survive_interruption_without_duplicate_body(self):
+        self.define("entry", ["int entry(void) {", "    return helper();", "}"])
+        self.define("helper", ["int helper(void) { return 0; }"])
+        self.edge("entry", "helper", 2)
+        self.snapshot()
+        self.common_need = "entry"
+        self.reviews["entry"] = "revise"
+        original = self.factory
+
+        def interrupt_after_revision(role, ident):
+            inner = original(role, ident)
+
+            def model(messages, *, timeout):
+                packet = json.loads(messages[1]["content"])
+                if (ident == "entry" and packet["task"]["kind"] == "review"
+                        and packet["spec"]["post_condition"] == "correct bytes"):
+                    raise KeyboardInterrupt
+                return inner(messages, timeout=timeout)
+            return model
+
+        self.factory = interrupt_after_revision
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_stage()
+        path = self.output / "stage2.json"
+        frozen, file_hash = read_stage2(path)
+        self.assertEqual(file_hash, sha256(path))
+        self.assertEqual(frozen["schema_version"], 2)
+        self.assertEqual(frozen["checkpoint_version"], 2)
+        saved = path.read_text()
+        self.assertEqual(saved.count('"correct bytes"'), 1)
+        self.assertEqual(saved.count('"16 writable bytes"'), 1)
+        row = frozen["records"]["entry"]
+        self.assertEqual(row["spec"]["post_condition"], "correct bytes")
+        self.assertEqual(row["spec_version"], digest(row["spec"]))
+        previous_version, = row["previous_specs"]
+        self.assertEqual(row["previous_specs"][previous_version]["post_condition"], "returns normally")
+        self.assertEqual(row["review_spec_version"], previous_version)
+        self.assertEqual(row["rejected"][0]["spec_version"], previous_version)
+        self.assertNotIn("spec", row["rejected"][0])
+        self.assertTrue({"draft", "candidate"}.isdisjoint(row))
+        self.assertTrue({"draft", "spec", "supplies"}.isdisjoint(frozen["functions"]["entry"]))
+
+        self.factory = original
+        self.events.clear()
+        state = self.run_stage(resume=True)
+        self.assertNotIn(("revise", "entry"), [(kind, ident) for kind, ident, _ in self.events])
+        self.assertNotIn(("write", "entry"), [(kind, ident) for kind, ident, _ in self.events])
+        revised = state["records"]["entry"]
+        self.assertEqual(revised["review_spec_version"], revised["spec_version"])
+        self.assertEqual(revised["supplies"], row["supplies"])
+        review = next(data for kind, ident, data in self.events if (kind, ident) == ("review", "entry"))
+        self.assertEqual(review["spec"], revised["spec"])
+        self.assertEqual(review["fixed_supplies"], revised["supplies"])
+
+        legacy = {**state, "schema_version": 1, "checkpoint_version": 1, "functions": {
+            ident: {**function, "draft": function_draft(state, ident)}
+            for ident, function in state["functions"].items()}}
+        legacy_path = self.output / "legacy.json"
+        legacy_path.write_text(json.dumps(legacy, indent=2))
+        new_evidence, old_evidence = load_evidence(path), load_evidence(legacy_path)
+        self.assertEqual(new_evidence.needs, old_evidence.needs)
+        self.assertEqual(import_needs(state), import_needs(legacy))
+        need_id, = new_evidence.needs
+        self.assertEqual(new_evidence.for_need(need_id), old_evidence.for_need(need_id))
+
+        project = Path(__file__).resolve().parents[1]
+        fixture = json.loads((project / "tests/fixtures/stage3-simplex-review.json").read_text())
+        fixture.update(function="entry", location=new_evidence.needs[need_id]["calls"][0]["site"]["location"])
+        reference = project / "example/minimal-simplex/references/fme/Rocq/fme_gmp_lib.v"
+        new_offline = run_offline(path, reference, fixture)
+        old_offline = run_offline(legacy_path, reference, fixture)
+        self.assertEqual(new_offline.pop("identity")["stage2_sha256"], sha256(path))
+        self.assertEqual(old_offline.pop("identity")["stage2_sha256"], sha256(legacy_path))
+        self.assertEqual(new_offline, old_offline)
+
+        corrupted = json.loads(path.read_text())
+        corrupted["records"]["entry"]["rejected"][0]["spec_version"] = "missing version"
+        self.output = self.root / "corrupted"
+        self.output.mkdir()
+        corrupted_path = self.output / "stage2.json"
+        corrupted_path.write_text(json.dumps(corrupted, indent=2))
+        before = corrupted_path.read_bytes()
+        self.events.clear()
+        with self.assertRaisesRegex(ValueError, "rejection references an unknown spec version"):
+            self.run_stage(resume=True)
+        self.assertEqual(self.events, [])
+        self.assertEqual(corrupted_path.read_bytes(), before)
+
+    def test_unchanged_and_previously_rejected_revisions_do_not_duplicate_specs(self):
+        self.define("entry", ["int entry(void) { return 0; }"])
+        self.snapshot()
+        original = self.factory
+
+        for revisit in (False, True):
+            with self.subTest(revisit=revisit):
+                self.output = self.root / ("revisit" if revisit else "unchanged")
+                revisions = 0
+
+                def factory(role, ident):
+                    inner = original(role, ident)
+
+                    def model(messages, *, timeout):
+                        nonlocal revisions
+                        packet = json.loads(messages[1]["content"])
+                        kind = packet["task"]["kind"]
+                        if kind == "review":
+                            return finish({"status": "revise", "reason": "update result", "issues": [
+                                {"clause": "post_condition", "detail": "fixture requirement"}]})
+                        if kind == "revise":
+                            revisions += 1
+                            body = packet["spec"]
+                            if revisions == 1:
+                                body["post_condition"] = "correct bytes"
+                            elif revisit:
+                                body["post_condition"] = "returns normally"
+                            return finish({"spec": body})
+                        return inner(messages, timeout=timeout)
+                    return model
+
+                self.factory = factory
+                state = self.run_stage(max_revisions=2)
+                row = state["records"]["entry"]
+                self.assertEqual(row["spec"]["post_condition"], "returns normally" if revisit else "correct bytes")
+                self.assertEqual(len(row["previous_specs"]), 1)
+                self.assertNotIn(row["spec_version"], row["previous_specs"])
+                self.assertTrue(all("spec" not in rejected for rejected in row["rejected"]))
+                self.assertEqual(row["rejected"][-1]["spec_version"], row["spec_version"])
+                self.assertEqual(state["functions"]["entry"]["status"], "conditional")
+                self.assertEqual(read_stage2(self.output / "stage2.json")[0], state)
 
     def test_source_discovery_through_entry_admits_a_new_target(self):
         self.define("entry", ["int entry(void) {", "    return leaf();", "}"])

@@ -8,6 +8,7 @@ import unittest
 
 from stage1.backend import BASE
 from stage1.pipeline import analyze
+from stage1.result import load_stage1
 
 
 @unittest.skipUnless(os.environ.get("LST_RUN_GRAPH_TESTS") == "1", "requires pinned graph backend")
@@ -52,10 +53,14 @@ class StageOneTests(unittest.TestCase):
 
     def run_stage(self, *entries):
         output = self.root / "run"
-        analyze(target=self.target, compile_commands=self.database, output=output,
+        result = analyze(target=self.target, compile_commands=self.database, output=output,
                          configuration="Linux x86_64 test", entries=entries, reuse_libraries=self.reuse,
                          deps_root=os.environ.get("LST_DEPS_ROOT", BASE))
-        return json.loads((output / "stage1.json").read_text())
+        path = output / "stage1.json"
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(json.loads(path.read_text())["schema_version"], 2)
+        self.assertEqual(load_stage1(path), result)
+        return result
 
     def selected(self, result):
         return {result["graph"]["nodes"][i]["name"] for i in result["scope"]["function_ids"]}
@@ -81,6 +86,24 @@ class StageOneTests(unittest.TestCase):
         self.assertFalse((self.target / ".codegraph").exists())
         self.assertEqual([(nodes[e["caller"]]["name"], nodes[e["callee"]]["name"])
                           for e in result["scope"]["callback_dependencies"]], [("entry", "callback")])
+
+    def test_header_keeps_all_translation_units_from_different_configs(self):
+        alternate = self.target / "alternate.c"
+        alternate.write_text('#include "feature.h"\nint other(int x) { return local(x); }\n')
+        self.units.append({"directory": str(self.target), "file": str(alternate),
+                           "arguments": ["cc", "-std=gnu11", "-c", str(alternate)]})
+        self.database.write_text(json.dumps(self.units))
+        result = self.run_stage("entry")
+        local, = [node for node in result["graph"]["nodes"].values() if node["name"] == "local"]
+        self.assertIs(type(local["translation_units"]), list)
+        self.assertCountEqual(local["translation_units"], [
+            {"library": "target", "path": "main.c"},
+            {"library": "target", "path": "alternate.c"},
+        ])
+        stored = json.loads((self.root / "run/stage1.json").read_text())["graph"]
+        group_id = stored["nodes"][local["id"]]["translation_unit_group"]
+        self.assertEqual([stored["translation_units"][index] for index in stored["translation_unit_groups"][group_id]],
+                         local["translation_units"])
 
     def test_whole_library_reports_unknown_indirect_call(self):
         result = self.run_stage()

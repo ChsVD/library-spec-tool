@@ -7,6 +7,7 @@ import subprocess
 from .backend import BASE, CODEGRAPH_VERSION, FM_COMMIT, checked, environment
 from .graph import build_graph, compute_scope
 from .inputs import compilation_units, owner, prepare_snapshot, read_inputs, sha256
+from .result import write_stage1
 from .value_flow import referenced_declarations
 
 
@@ -115,7 +116,7 @@ def analyze(*, target, compile_commands, output, configuration, entries=(), reus
                 "adapter_files": {path.name: sha256(path) for path in sorted(Path(__file__).parent.glob("*.py"))},
             },
         }
-        write_json(output / "stage1.json", result)
+        write_stage1(output / "stage1.json", result)
         return result
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         write_json(output / "failure.json", {"status": "stage1_failed", "message": str(exc)})
