@@ -96,7 +96,7 @@ def execute_before_review(execute, task, state, scheduler, factory, guide, timeo
         raise
     except Exception as exc:
         if isinstance(exc, DraftDeadline) or time.monotonic() - started >= remaining:
-            reason = f"未能在 15 分钟内交给正文审核。所在环节：{phase}。最后活动：{detail}。"
+            reason = f"未能在 {FIRST_DRAFT_SECONDS // 60} 分钟内交给正文审核。所在环节：{phase}。最后活动：{detail}。"
             return {"error": reason, "first_draft_expired": True}
         interrupted = True
         raise
@@ -117,6 +117,7 @@ def run(*, stage1_result, output, model_factory, background=(), top_level_spec=(
         member_batch_size=None, stop_after_functions=None, contract_store_root=DEFAULT_ROOT,
         execute_batch=None):
     """Run the isolated stage-two roles with a resumable, stage-three compatible handoff."""
+    from . import fm_roles
     from .edge_discovery import PROMPT as EDGE_PROMPT
     from .edge_trace import index_source
     from .exchange import BODY_REVIEWER, BODY_TOOLS, CALL_REVIEWER, REQUIREMENT_WRITER, SCOPED_REVIEWER, SCOPED_WRITER
@@ -154,7 +155,7 @@ def run(*, stage1_result, output, model_factory, background=(), top_level_spec=(
         "materials_sha256": digest(materials.digests), "reuse_contracts": materials.contracts,
         "top_level_spec": [{"path": str(materials.paths[alias]), "sha256": materials.digests[alias]}
                            for alias in materials.top_level_spec],
-        "prompt_sha256": digest([EDGE_PROMPT, SCOPED_WRITER, SCOPED_REVIEWER, BODY_REVIEWER, BODY_TOOLS, CALL_REVIEWER, REQUIREMENT_WRITER, TOOLS,
+        "prompt_sha256": digest([fm_roles.AGENT_GUIDE, fm_roles.WRITER, fm_roles.BODY, fm_roles.CALL, fm_roles.COMBINED, EDGE_PROMPT, SCOPED_WRITER, SCOPED_REVIEWER, BODY_REVIEWER, BODY_TOOLS, CALL_REVIEWER, REQUIREMENT_WRITER, TOOLS,
                                  WRITE_GUIDE, DECISION_GUIDE]),
         "model": model_identity, "max_chars": max_chars, "max_revisions": max_revisions,
         "contract_store": str(Path(contract_store_root).resolve()),

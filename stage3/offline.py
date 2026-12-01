@@ -5,11 +5,27 @@ from hashlib import sha256
 import json
 
 
-def import_needs(stage2):
-    checks = defaultdict(list)
+def call_check_entries(stage2):
+    """Read the call-indexed handoff or the older per-function checks."""
+    if "call_checks" in stage2:
+        for call_id, check in stage2["call_checks"].items():
+            call = stage2["calls"].get(call_id, {})
+            yield call.get("caller"), call_id, check
+        return
     for owner, function in stage2["functions"].items():
         for call_id, check in function.get("call_checks", {}).items():
-            checks[call_id].append({"saved_by": owner, "check": check})
+            yield owner, call_id, check
+
+
+def unresolved_call_ids(calls):
+    return [call["call_id"] for call in calls
+            if any(row["check"]["status"] != "compatible" for row in call["checks"])]
+
+
+def import_needs(stage2):
+    checks = defaultdict(list)
+    for owner, call_id, check in call_check_entries(stage2):
+        checks[call_id].append({"saved_by": owner, "check": check})
     result = []
     for function_id, function in stage2["functions"].items():
         draft = function.get("draft")
@@ -30,7 +46,8 @@ def import_needs(stage2):
                 "id": f"{function_id}:{ordinal}:{digest}",
                 "function_id": function_id, "ordinal": ordinal, "original": original,
                 "status": function["status"], "reason": function["reason"],
-                "unverified_dependencies": function["unverified_dependencies"], "calls": calls,
+                "unverified_dependencies": list(dict.fromkeys(
+                    function["unverified_dependencies"] + unresolved_call_ids(calls))), "calls": calls,
             })
     return result
 

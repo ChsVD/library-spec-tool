@@ -2,6 +2,7 @@
 import copy
 import json
 
+from . import fm_roles
 from .exchange import BODY_REVIEWER, BODY_TOOLS, ExchangeLimit, TOOLS
 from .materials import MaterialReadError
 from .schedule import digest
@@ -361,7 +362,16 @@ def build_packet(task, budget, *, materials, reader, nodes, audit=None, extra=No
         task = {**task, "functions": {ident: {key: value for key, value in node.items()
                                               if key != "translation_units"}
                                       for ident, node in task["functions"].items()}}
-    local_body = prompt == BODY_REVIEWER
+    if prompt in (fm_roles.WRITER, fm_roles.BODY, fm_roles.CALL, fm_roles.COMBINED):
+        task = {k: v for k, v in task.items() if k not in
+                ("component_members", "basis", "material_versions", "context_chars")}
+        if prompt == fm_roles.WRITER:
+            incoming = task.get("incoming", {})
+            task["upstream"] = {ident: {**{k: v for k, v in parent.items() if k in ("cases", "assumptions")},
+                                        "call_requirements": [req for req in parent.get("call_requirements", [])
+                                                              if req["call_id"] in incoming]}
+                                for ident, parent in task.get("upstream", {}).items() if parent}
+    local_body = prompt in (BODY_REVIEWER, fm_roles.BODY)
     if local_body:
         # Retain parent demands, without inviting an independent audit of every parent.
         task = {**task, "incoming": {}, "upstream": {ident: {"call_requirements": row["call_requirements"]}

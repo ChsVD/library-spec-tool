@@ -159,9 +159,9 @@ class StageTwoTests(unittest.TestCase):
         self.source("entry", "int entry(int *p) { return write_value(p); }")
         self.edge("entry", "write_value")
         for argument, call_status, final, call_reason in (
-            ("&local", "compatible", "approved", "entry.c:1 passes its writable local"),
-            ("p", "unknown", "conditional", "entry.c:1 has no evidence of writable storage for p"),
-            ("0", "conflict", "blocked", "entry.c:1 passes null, violating writable.Require"),
+            ("&local", "compatible", "completed", "entry.c:1 passes its writable local"),
+            ("p", "unknown", "partial", "entry.c:1 has no evidence of writable storage for p"),
+            ("0", "conflict", "partial", "entry.c:1 passes null, violating writable.Require"),
         ):
             with self.subTest(argument=argument):
                 source = self.project / "target/entry.c"
@@ -200,10 +200,12 @@ class StageTwoTests(unittest.TestCase):
 
                 result = self.run_stage(model_factory=factory)
                 record = result["functions"]["write_value"]
-                self.assertEqual(record["status"], final)
+                self.assertEqual(result["status"], final)
+                self.assertEqual(record["status"], "approved")
+                self.assertEqual(result["functions"]["entry"]["status"], "approved")
                 self.assertEqual(record["body_review"], {"status": "approved", "reason": "fixture",
                                                         "open_obligations": []})
-                check, = record["call_checks"].values()
+                check, = result["call_checks"].values()
                 self.assertEqual((check["status"], check["reason"]), (call_status, call_reason))
                 self.assertEqual(check["local_match"]["status"],
                                  {"compatible": "unconditional", "unknown": "insufficient",
@@ -253,7 +255,8 @@ class StageTwoTests(unittest.TestCase):
         result = self.run_stage(model_factory=factory)
         self.assertIn("initialize", refreshes)
         rows = result["functions"]
-        check, = rows["initialize"]["call_checks"].values()
+        initializer, = (key for key, call in result["calls"].items() if call["callee"] == "initialize")
+        check = result["call_checks"][initializer]
         self.assertEqual(check["local_match"]["status"], "conditional")
         self.assertEqual(rows["initialize"]["body_review"]["status"], "approved")
         result["function_records"]["allocate"]["body_review"]["reason"] = "changed provider evidence"
@@ -264,7 +267,7 @@ class StageTwoTests(unittest.TestCase):
         self.assertEqual(self.writes, [])
         self.assertEqual(set(refreshes), {"allocate", "initialize"})
         self.assertEqual(updated["functions"]["later"], rows["later"])
-        refreshed, = updated["functions"]["initialize"]["call_checks"].values()
+        refreshed = updated["call_checks"][initializer]
         self.assertNotEqual(refreshed["local_match_binding"], check["local_match_binding"])
 
         updated["function_records"]["maybe_invalidate"]["body_review"]["reason"] = "changed potential invalidator"
@@ -319,7 +322,7 @@ class StageTwoTests(unittest.TestCase):
 
         first = self.run_stage(model_factory=factory)
         row = first["functions"]["render"]
-        call = next(check for key, check in row["call_checks"].items()
+        call = next(check for key, check in first["call_checks"].items()
                     if first["calls"][key]["callee"] == "render")
         self.assertEqual(call["status"], "compatible")
         self.assertEqual(row["status"], "conditional")
@@ -337,7 +340,7 @@ class StageTwoTests(unittest.TestCase):
         self.assertEqual(reviewed["status"], "approved")
         self.assertEqual(reviewed["body_review"]["status"], "approved")
         self.assertEqual(reviewed["body_review"]["open_obligations"], [])
-        self.assertTrue(all(check["status"] == "compatible" for check in reviewed["call_checks"].values()))
+        self.assertTrue(all(check["status"] == "compatible" for check in second["call_checks"].values()))
 
     def test_body_review_validation_checks_obligations_against_current_cases(self):
         task = {"members": ["f"]}
@@ -377,9 +380,9 @@ class StageTwoTests(unittest.TestCase):
         calls = {(row["caller"], row["callee"]): key for key, row in first["calls"].items()}
         forward = calls["c", "d"]
         backward = calls["e", "a"]
-        self.assertEqual(first["functions"]["c"]["call_checks"][forward]["status"], "unknown")
-        self.assertEqual(first["functions"]["a"]["call_checks"][backward]["status"], "unknown")
-        self.assertEqual(first["functions"]["b"]["call_checks"][calls["b", "c"]]["status"], "compatible")
+        self.assertEqual(first["call_checks"][forward]["status"], "pending")
+        self.assertEqual(first["call_checks"][backward]["status"], "pending")
+        self.assertEqual(first["call_checks"][calls["b", "c"]]["status"], "compatible")
 
         self.writes.clear()
         later = self.run_stage(resume=True, stop_after_functions=6)
@@ -387,8 +390,8 @@ class StageTwoTests(unittest.TestCase):
         self.assertEqual(len(later["functions"]), 6)
         self.assertEqual(later["functions"]["entry"], first["functions"]["entry"])
         self.assertEqual(later["functions"]["a"]["status"], "approved")
-        for ident, check in [("c", forward), ("d", forward), ("e", backward), ("a", backward)]:
-            self.assertEqual(later["functions"][ident]["call_checks"][check]["status"], "compatible")
+        for check in (forward, backward):
+            self.assertEqual(later["call_checks"][check]["status"], "compatible")
         self.assertEqual(later["functions"]["c"]["body_review"], first["functions"]["c"]["body_review"])
         self.assertEqual(later["functions"]["c"]["body_review"]["open_obligations"], [obligation])
         self.assertEqual(later["functions"]["c"]["status"], "conditional")
@@ -410,16 +413,17 @@ class StageTwoTests(unittest.TestCase):
         call_id = next(key for key, call in first["calls"].items() if call["callee"] == "b")
         self.assertFalse(any(call_id in audit for _, audit in self.audits))
         self.assertEqual(a["body_review"]["status"], "approved")
-        self.assertEqual(a["status"], "conditional")
-        self.assertEqual(a["call_checks"][call_id]["status"], "unknown")
+        self.assertEqual(a["status"], "approved")
+        self.assertEqual(first["call_checks"][call_id]["review_state"], "unreviewed")
+        self.assertEqual(first["call_checks"][call_id]["status"], "pending")
 
         result = self.run_stage(resume=True)
         for ident in ("a", "b"):
             with self.subTest(ident=ident):
                 row = result["functions"][ident]
                 self.assertEqual(row["body_review"]["status"], "approved")
-                self.assertEqual(row["status"], "blocked")
-                self.assertEqual(row["call_checks"][call_id]["status"], "conflict")
+                self.assertEqual(row["status"], "approved")
+        self.assertEqual(result["call_checks"][call_id]["status"], "conflict")
 
     def test_recursive_checks_are_refreshed_when_bound_peer_changes(self):
         self.source("a", "int a(int depth) { return depth ? b(depth - 1) : 0; }")
@@ -435,9 +439,9 @@ class StageTwoTests(unittest.TestCase):
         updated = self.run_stage(resume=True)
         for ident in ("a", "b"):
             self.assertEqual(updated["functions"][ident]["body_review"]["status"], "approved")
-            self.assertEqual(updated["functions"][ident]["call_checks"][call_id]["status"], "conflict")
+        self.assertEqual(updated["call_checks"][call_id]["status"], "conflict")
 
-    def test_recursive_budget_block_records_reason_without_body_review(self):
+    def test_recursive_budget_failure_records_reason_without_body_review(self):
         for caller, callee in [("a", "b"), ("b", "a")]:
             self.source(caller, f"int {caller}(void) {{ return {callee}(); }}")
             self.edge(caller, callee)
@@ -449,11 +453,11 @@ class StageTwoTests(unittest.TestCase):
             return self.factory(role, ident)
 
         result = self.run_stage(model_factory=factory, member_batch_size=1)
-        blocked = result["functions"]["a"]
-        self.assertEqual(blocked["status"], "blocked")
-        self.assertIn("context budget", blocked["reason"])
-        self.assertIsNone(blocked["draft"])
-        self.assertNotIn("body_review", blocked)
+        pending = result["functions"]["a"]
+        self.assertEqual(pending["status"], "pending")
+        self.assertIn("context budget", pending["reason"])
+        self.assertIsNone(pending["draft"])
+        self.assertNotIn("body_review", pending)
         self.assertEqual(result["functions"]["b"]["body_review"]["status"], "approved")
         self.assertEqual(self.run_stage(resume=True), result)
 
@@ -502,7 +506,7 @@ class StageTwoTests(unittest.TestCase):
         self.conflict.add("ref")
         result = self.run_stage(reuse_contracts=declaration)
         self.assertEqual(result["status"], "partial")
-        self.assertEqual(result["functions"]["entry"]["status"], "blocked")
+        self.assertEqual(result["functions"]["entry"]["status"], "approved")
         self.assertEqual(result["functions"]["entry"]["body_review"]["status"], "approved")
         self.assertEqual(result["functions"]["independent"]["status"], "approved")
 

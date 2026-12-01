@@ -10,6 +10,8 @@ from stage2.materials import MaterialReadError
 from stage2.reader import Reader
 from stage2.schedule import digest
 
+from .offline import call_check_entries, unresolved_call_ids
+
 
 class EvidenceUnavailable(MaterialReadError):
     """A pinned source is absent, unreadable, or has changed."""
@@ -117,15 +119,15 @@ class Evidence:
         functions = self.stage2["functions"]
         sites = self.stage2["calls"]
         checks, requirements, call_by_function = defaultdict(list), {}, defaultdict(dict)
+        for owner, call_id, check in call_check_entries(self.stage2):
+            if call_id not in sites:
+                raise ValueError(f"stage-two check names an unknown call ID: {call_id}")
+            if check.get("call_id", call_id) != call_id:
+                raise ValueError(f"stage-two check disagrees with its call ID: {call_id}")
+            checks[call_id].append({"saved_by": owner, "check": check})
         for owner, function in functions.items():
             if owner not in self.nodes:
                 raise ValueError(f"stage-two function has no bound stage-one identity: {owner}")
-            for call_id, check in function.get("call_checks", {}).items():
-                if call_id not in sites:
-                    raise ValueError(f"stage-two check names an unknown call ID: {call_id}")
-                if check.get("call_id", call_id) != call_id:
-                    raise ValueError(f"stage-two check disagrees with its call ID: {call_id}")
-                checks[call_id].append({"saved_by": owner, "check": check})
             for requirement in (function.get("draft") or {}).get("call_requirements", []):
                 call_id = requirement["call_id"]
                 if call_id not in sites or sites[call_id]["caller"] != owner:
@@ -146,9 +148,10 @@ class Evidence:
         needs, blocked = {}, []
         for function_id, function in functions.items():
             draft = function.get("draft")
-            status = {"status": function["status"], "reason": function.get("reason"),
-                      "unverified_dependencies": function.get("unverified_dependencies", [])}
             calls = list(call_by_function[function_id].values())
+            pending = function.get("unverified_dependencies", []) + unresolved_call_ids(calls)
+            status = {"status": function["status"], "reason": function.get("reason"),
+                      "unverified_dependencies": list(dict.fromkeys(pending))}
             conflicts = [
                 call["call_id"] for call in calls
                 if any(row["check"]["status"] == "conflict" for row in call["checks"])
@@ -396,5 +399,6 @@ class Evidence:
             "calls": calls, "related_functions": related_functions, "reuse_contracts": reuse_contracts,
             "sources": list(delivered.values()), "read_errors": read_errors,
             "analysis_gaps": gaps,
+            "function_coverage": self.stage2["functions"][function_id].get("function_coverage"),
             "analysis_translation_failures": self.stage2.get("analysis_translation_failures", []),
         }

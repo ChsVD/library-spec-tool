@@ -1,7 +1,8 @@
 """Execute a single stage-two role with fresh, task-scoped material."""
-from .contract_tools import ContractTools, DECISION_GUIDE, WRITE_GUIDE
+from . import fm_roles
+from .contract_tools import ContractTools, DECISION_GUIDE
 from .edge_discovery import discover
-from .exchange import (BODY_REVIEWER, CALL_REVIEWER, REQUIREMENT_WRITER, SCOPED_REVIEWER, SCOPED_WRITER, ExchangeLimit, exchange,
+from .exchange import (REQUIREMENT_WRITER, ExchangeLimit, exchange,
                        validate_requirement_revision, validate_scoped_draft, validate_scoped_review)
 from .materials import MaterialReadError
 from .packets import ContractContext, build_packet
@@ -18,6 +19,8 @@ def execute(task, state, scheduler, factory, guide, timeout, max_chars):
     telemetry = []
 
     def invoke(role, prompt, reader, validator, *, audit=None, extra=None, task_guide=guide):
+        if prompt != DECISION_GUIDE:
+            task_guide = "\n".join(filter(None, (fm_roles.AGENT_GUIDE, task_guide)))
         try:
             data = build_packet(context, max_chars, materials=materials, reader=reader, nodes=nodes,
                                 audit=audit, extra=extra, prompt=prompt, guide=task_guide, role=role)
@@ -40,9 +43,21 @@ def execute(task, state, scheduler, factory, guide, timeout, max_chars):
         feedback = []
 
         def finish_writer(report, reader):
-            if builtin.calls:
-                builtin.require_lookups()
-            return validate_scoped_draft(report, reader, context, nodes, digest)
+            node = nodes[ident]
+            loc = node["source"]
+            path = materials.alias(node["library"], loc["path"])
+            # Use only source actually delivered, including excerpts of long functions.
+            fragments = sorted((max(start, loc["line"]), min(end, loc["end_line"]))
+                               for start, end, _ in reader.reads.get(path, ())
+                               if end >= loc["line"] and start <= loc["end_line"])
+            evidence = []
+            for start, end in fragments:
+                if evidence and start <= evidence[-1]["end"] + 1:
+                    evidence[-1]["end"] = max(evidence[-1]["end"], end)
+                else:
+                    evidence.append({"path": path, "start": start, "end": end})
+            draft = fm_roles.writer_report(report, ident, node, evidence)
+            return validate_scoped_draft(draft, reader, context, nodes, digest)
 
         def review_proposals():
             waiting = [item for item in builtin.proposals.values() if item["status"] == "pending"]
@@ -56,12 +71,9 @@ def execute(task, state, scheduler, factory, guide, timeout, max_chars):
 
         extra = {"allowed_changes": ["body", "outgoing_requirements", "common_needs"]}
         if kind == "generate":
-            extra["instructions"] = ("Use top-level promises and upstream demands as the starting point. "
-                                     "Use the writing guide for expressing clauses. Its proof and interface "
-                                     "validation steps apply later. Finish once local cases and outgoing "
-                                     "demands are specified; missing callee drafts need no search. Use writing_source expanded_line as "
-                                     "configured line evidence. Candidate definitions alone do not establish "
-                                     "the active branch. State the affected unknown if evidence is missing.")
+            extra["call_targets"] = {key: nodes.get(call["callee"], {}).get("name") or
+                                     call["detail"].get("name") or call["callee"]
+                                     for key, call in context["outgoing"].items()}
         if kind == "revise_body":
             extra.update(previous_drafts={ident: (active[ident]["draft"] if ident in active
                                                   else record["rejected"]["draft"])},
@@ -82,11 +94,12 @@ def execute(task, state, scheduler, factory, guide, timeout, max_chars):
             reader = materials.reader()
             if builtin.calls:
                 builtin.looked_up.clear()
+                extra["builtin_contracts"] = builtin.lookup({"call_ids": list(builtin.calls)}, budget=max_chars // 8)
                 builtin.attach(reader, "write" if attempt < 2 else "lookup")
                 if feedback:
                     extra["contract_change_feedback"] = feedback[-3:]
-            draft, _ = invoke("write", SCOPED_WRITER, reader, finish_writer, audit=audit, extra=extra,
-                              task_guide=guide + ("\n" + WRITE_GUIDE if builtin.calls else ""))
+            draft, _ = invoke("write", fm_roles.WRITER, reader, finish_writer, audit=audit, extra=extra,
+                              task_guide="")
             if not builtin.proposals:
                 return {"draft": draft[ident]}
             review_proposals()
@@ -115,13 +128,10 @@ def execute(task, state, scheduler, factory, guide, timeout, max_chars):
         reader = materials.reader()
         drafts = {}
         extra = {"allowed_changes": [], "edge_proposals": {}}
-        prompt = SCOPED_REVIEWER
+        prompt = fm_roles.COMBINED
         if kind == "compare_call":
-            prompt = CALL_REVIEWER
+            prompt = fm_roles.CALL
             audit = scheduler.audits(state, active, [task["call_id"]])
-            extra["instructions"] = ("Compare only the supplied call. Return functions:[] and edge_reviews:[]. "
-                                     "Judge the actual caller case, the path and both sides of the contract. "
-                                     "Identify a repairable requirement or body error only with evidence.")
         else:
             candidate = record["candidate"]
             audit = scheduler.candidate_audits(state, ident, candidate, active)
@@ -136,9 +146,8 @@ def execute(task, state, scheduler, factory, guide, timeout, max_chars):
                                           "case or guarantee that ceases to hold. Review only that call.")
             else:
                 drafts[ident] = candidate["draft"]
-                extra["instructions"] = ("Independently review the body and compare every supplied outgoing "
-                                         "requirement against its actual caller case and the available callee "
-                                         "contract. Leave missing evidence and implementation conflicts visible.")
+                extra["instructions"] = ("Make the body judgment under the candidate's direct call expectations. "
+                                         "For each supplied outgoing call, give a separate compatibility verdict.")
                 discovery = state["run"]["discovery"].get(ident, {})
                 refs = [ref for site in discovery.get("sites", {}).values()
                         if site.get("status") in ("unresolved", "partial") for ref in site.get("evidence", [])]
@@ -148,11 +157,11 @@ def execute(task, state, scheduler, factory, guide, timeout, max_chars):
                         refs.extend(edge.get("binding_evidence") or edge.get("evidence", []))
                 extra["binding_refs"] = refs
                 if ident not in active:
-                    prompt = BODY_REVIEWER
+                    prompt = fm_roles.BODY
                     extra["instructions"] = ("Review the caller's own cases and every outgoing demand in drafts. "
                                              "Assume those demands when checking the local implementation; "
                                              "check their necessity, arguments and available resources. "
-                                             "Return call_checks:[]; the scheduler compares endpoints separately.")
+                                             "The scheduler compares endpoints separately.")
                 if ident in active:
                     extra["previous_drafts"] = {ident: active[ident]["draft"]}
                 if candidate.get("finding"):
@@ -164,10 +173,12 @@ def execute(task, state, scheduler, factory, guide, timeout, max_chars):
             extra["builtin_contracts"] = builtin.pin(audit)
             builtin.attach(reader, "pinned")
         review_context = {**context, "members": list(drafts)}
-        reviews, checks, _ = invoke("review", prompt, reader,
-                                    lambda report, r: validate_scoped_review(report, review_context, drafts,
-                                                                             audit, r), audit=audit, extra=extra,
-                                     task_guide="" if prompt in (BODY_REVIEWER, CALL_REVIEWER) else guide)
+        def finish_review(report, reader):
+            normalized = fm_roles.review_report(report, drafts, audit)
+            return validate_scoped_review(normalized, review_context, drafts, audit, reader)
+
+        reviews, checks, _ = invoke("review", prompt, reader, finish_review, audit=audit, extra=extra,
+                                    task_guide="")
         return {"reviews": reviews, "checks": checks, "audit": audit}
 
     try:

@@ -124,8 +124,7 @@ class ContractToolTests(unittest.TestCase):
                             for d in self.requests))
         changes = json.loads((self.root / "first/contract-changes.json").read_text())
         self.assertEqual([p["status"] for p in changes["events"]], ["rejected", "approved"])
-        record, = result["functions"].values()
-        self.assertEqual({c["contract"]["version"] for c in record["call_checks"].values()}, {1})
+        self.assertEqual({c["contract"]["version"] for c in result["call_checks"].values()}, {1})
         self.stage("reuse")
         self.assertEqual(json.loads((self.root / "reuse/contract-changes.json").read_text())["events"], [])
         self.modify = True
@@ -136,7 +135,7 @@ class ContractToolTests(unittest.TestCase):
         self.assertNotEqual(row["before"], row["spec"])
         refreshed = self.stage("first", resume=True)
         record, = refreshed["functions"].values()
-        self.assertEqual({c["contract"]["version"] for c in record["call_checks"].values()}, {2})
+        self.assertEqual({c["contract"]["version"] for c in refreshed["call_checks"].values()}, {2})
         self.assertEqual(next(iter(result["functions"].values()))["draft"], record["draft"])
 
     def test_cas_recovery_and_scope_mismatch(self):
@@ -265,8 +264,9 @@ class ContractToolTests(unittest.TestCase):
         self.abstain = True
         result = self.stage("abstain")
         draft, = result["functions"].values()
-        self.assertEqual(draft["status"], "conditional")
-        for check in draft["call_checks"].values():
+        self.assertEqual(draft["status"], "approved")
+        self.assertEqual(result["status"], "partial")
+        for check in result["call_checks"].values():
             self.assertEqual((check["contract_lookup"], check["status"]), ("missing", "unknown"))
         self.assertEqual(self.decisions, [])
 
@@ -277,8 +277,7 @@ class ContractToolTests(unittest.TestCase):
         result = self.stage("unknown")
         self.assertEqual(result["status"], "partial")
         self.assertEqual(self.decisions, [])
-        record, = result["functions"].values()
-        self.assertTrue(all(c["status"] == "unknown" for c in record["call_checks"].values()))
+        self.assertTrue(all(c["status"] == "unknown" for c in result["call_checks"].values()))
 
     @unittest.skipUnless(os.environ.get("LST_RUN_GRAPH_TESTS") == "1", "requires pinned graph backend")
     def test_real_clang_calls_and_missing_end_path(self):
@@ -297,9 +296,10 @@ class ContractToolTests(unittest.TestCase):
         self.reject_first = False
         result = self.stage("negative")
         record, = result["functions"].values()
-        self.assertEqual(record["status"], "blocked")
-        self.assertEqual({c["status"] for c in record["call_checks"].values()}, {"compatible", "conflict"})
-        self.assertTrue(all("contract" in c for c in record["call_checks"].values()))
+        self.assertEqual(record["status"], "approved")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual({c["status"] for c in result["call_checks"].values()}, {"compatible", "conflict"})
+        self.assertTrue(all("contract" in c for c in result["call_checks"].values()))
         source.write_text(self.unit.read_text())
         second = self.root / "paired"
         analyze(target=target, compile_commands=db, output=second, configuration="Linux",

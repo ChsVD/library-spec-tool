@@ -7,7 +7,7 @@ from .schedule import UNRESOLVED_DISCOVERY_KINDS, digest, plan, task_description
 
 
 CHECKPOINT_VERSION = 3
-RULES_VERSION = 4
+RULES_VERSION = 5
 ROLES = {
     "discover": "edge",
     "generate": "write",
@@ -45,8 +45,10 @@ def body_content(draft):
 
 def call_basis(audit, check=None):
     row = {key: value for key, value in audit.items() if key != "prior_calls"}
-    if check is not None:
-        refs = dependent_calls(audit, check["local_match"]) if check.get("local_match") else set()
+    if check is not None and not check.get("uses_prior_context"):
+        refs = set(check.get("prior_call_dependencies", ()))
+        if check.get("local_match"):
+            refs.update(dependent_calls(audit, check["local_match"]))
         row["prior_calls"] = {key: audit["prior_calls"].get(key) for key in sorted(refs)}
     else:
         row["prior_calls"] = audit["prior_calls"]
@@ -290,9 +292,18 @@ class IncrementalSchedule:
         self.next_task(updated)
         run = updated["run"]
         key = task["task_id"]
-        if run["pending"].get(key) != task:
-            return state
         ident, kind = task["function_id"], task["kind"]
+        if run["pending"].get(key) != task:
+            # A parallel comparison may have changed evidence that this report did not use.
+            call_id = task.get("call_id")
+            if kind != "compare_call" or result.get("error") or not any(
+                    other["kind"] == kind and other["call_id"] == call_id
+                    for other in run["pending"].values()):
+                return state
+            check = result["checks"][call_id]
+            current_audit = self.audits(updated, self.active_functions(updated), [call_id])[call_id]
+            if call_basis(result["audit"][call_id], check) != call_basis(current_audit, check):
+                return state
         record = updated["function_records"][ident]
         outcome = "accepted"
         if kind.startswith("revise_"):
@@ -309,8 +320,8 @@ class IncrementalSchedule:
             elif kind == "compare_call":
                 call_id = task["call_id"]
                 audit = self.audits(updated, self.active_functions(updated), [call_id])
-                self.store_check(updated, call_id, {"call_id": call_id, "status": "unknown", "reason": error},
-                                 audit[call_id])
+                self.store_check(updated, call_id, {"call_id": call_id, "status": "pending", "reason": error,
+                                                   "review_state": "failed"}, audit[call_id])
                 updated["call_records"][call_id].pop("refresh_after_body_change", None)
         elif kind == "discover":
             self.commit_discovery(updated, ident, result)
@@ -481,7 +492,7 @@ class IncrementalSchedule:
 
     def export(self, state):
         """Project canonical records onto the stage-three compatible handoff."""
-        scope, nodes, calls, outgoing, incoming, _ = self.planned(state)
+        scope, nodes, calls, _, _, _ = self.planned(state)
         state["scope"] = scope
         state["calls"] = calls
         run = state["run"]
@@ -495,41 +506,52 @@ class IncrementalSchedule:
         active = self.active_functions(state)
         audits = self.audits(state, active)
         checks = {}
-        for key in calls:
-            check = current_check(state["call_records"][key], audits[key]) if key in audits else None
-            checks[key] = check or {
-                "call_id": key, "status": "unknown",
-                "reason": "A current comparison is pending or a contract endpoint is unavailable.",
-            }
+        for key, call in calls.items():
+            record = state["call_records"][key]
+            check = current_check(record, audits[key]) if key in audits else None
+            if check:
+                # Older checkpoints represented exchange failures as unknown verdicts.
+                failures = state["function_records"].get(call["caller"], {}).get("failures", {})
+                failed = (check["status"] == "unknown" and any(
+                    item.get("kind") == "compare_call" and item.get("call_id") == key
+                    and item["reason"] == check["reason"] for item in failures.values()))
+                if failed:
+                    check = {**check, "status": "pending", "review_state": "failed"}
+                checks[key] = {"review_state": "reviewed", **check}
+                continue
+            stale = "check" in record
+            checks[key] = {"call_id": key, "status": "pending",
+                           "review_state": "stale" if stale else "unreviewed",
+                           "reason": ("The comparison needs review after its evidence changed." if stale
+                                      else "A current comparison is pending or a contract endpoint is unavailable.")}
+        state["call_checks"] = checks
+
         export = {}
         for ident, record in state["function_records"].items():
             active_row = active.get(ident)
-            related = {key: checks[key] for key in (outgoing[ident] | incoming[ident])}
-            pending = [key for key, check in related.items() if check["status"] != "compatible"]
-            pending.extend(gap["gap_id"] for gap in discovery_gaps.get(ident, ()))
+            pending = [gap["gap_id"] for gap in discovery_gaps.get(ident, ())]
+            if nodes[ident]["status"] == "syntax_fallback":
+                pending.append("source analysis used syntax fallback")
             if active_row:
-                status = active_row["status"]
-                reason = active_row["body_review"]["reason"]
-                conflict = next((key for key, check in related.items() if check["status"] == "conflict"), None)
-                if conflict:
-                    status = "blocked"
-                    reason = f"Call conflict at {conflict}: {related[conflict]['reason']}"
-                elif pending and status == "approved":
-                    status = "conditional"
-                if nodes[ident]["status"] == "syntax_fallback":
-                    pending.append("source analysis used syntax fallback")
-                    if status == "approved":
-                        status = "conditional"
-                if status == "conditional" and active_row["status"] == "approved":
-                    reason = f"Body approved with an unresolved dependency at {pending[0]}."
+                row = active_row
+                status = row["status"]
+                reason = row["body_review"]["reason"]
             else:
-                status = "blocked"
+                row = {"draft": None}
+                rejected = record.get("rejected", {}).get("review")
+                if rejected:
+                    row["body_review"] = checked_body(rejected)
                 reason = (record.get("first_draft_budget", {}).get("stop_reason") or record.get("discovery_error")
-                          or record.get("rejected", {}).get("review", {}).get("reason")
-                          or next((item["reason"] for item in record.get("failures", {}).values()), None)
-                          or "A current independently reviewed contract is pending.")
-            export[ident] = {**(active_row or {"draft": None}), "status": status, "reason": reason,
-                             "call_checks": related, "unverified_dependencies": pending}
+                          or (rejected or {}).get("reason")
+                          or next((item["reason"] for item in record.get("failures", {}).values()
+                                   if item["kind"] in ("generate", "review_body", "discover")), None))
+                status = "blocked" if rejected else "pending"
+                reason = reason or "A current independently reviewed contract is pending."
+            coverage = run["discovery"].get(ident, {}).get("function_coverage")
+            if coverage is not None:
+                row = {**row, "function_coverage": coverage}
+            export[ident] = {**row, "status": status, "reason": reason,
+                             "unverified_dependencies": pending}
         state["functions"] = export
         citations = set()
 
@@ -560,5 +582,7 @@ class IncrementalSchedule:
         run["not_admitted"] = sorted(set(scope["function_ids"]) - export.keys())
         run["stop_reason"] = ("pending_tasks" if run["pending"] else "function_limit" if limited else "queue_empty")
         partial = (limited or state["analysis_gaps"] or state["analysis_translation_failures"]
-                   or any(item["status"] != "approved" for item in export.values()))
+                   or any(item["status"] != "approved" or item["unverified_dependencies"]
+                          for item in export.values())
+                   or any(check["status"] != "compatible" for check in checks.values()))
         state["status"] = "in_progress" if run["pending"] else "partial" if partial else "completed"

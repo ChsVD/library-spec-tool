@@ -159,6 +159,160 @@ class IncrementalScheduleTests(unittest.TestCase):
         return run(stage1_result=self.stage1, output=self.output, model_factory=self.factory,
                    contract_store_root=self.root / "contract_store", **kwargs)
 
+    def test_fm_spec_info_and_short_verdicts_reach_checkpoint(self):
+        self.function("entry", ["int entry(void) {", "    helper(1);", "    helper(0);",
+                                "    return helper(2);", "}"])
+        self.function("helper", ["int helper(int x) { return x ? 1 : -1; }"])
+        self.edge("entry", "helper", 2, 3, 4)
+        self.prepare()
+        instructions = (Path(__file__).resolve().parents[1] / "stage2/AGENTS.md").read_text(encoding="utf-8")
+        original = self.factory
+
+        def factory(role, ident):
+            if role == "edge":
+                return original(role, ident)
+
+            def model(messages, *, timeout):
+                prompt = messages[0]["content"]
+                self.assertIn(instructions, prompt)
+                packet = json.loads(messages[1]["content"])
+                task = packet["task"]
+                if role == "write":
+                    source = packet["source"][ident]
+                    evidence = [{key: source[key] for key in ("path", "start", "end")}]
+                    premise = "fixture environment" if ident == "entry" else "x must be nonzero"
+                    return finish({"spec": {"signature": ident + "(void)", "pre_condition": premise,
+                                            "post_condition": "returns one",
+                                            "common_needs": [{"kind": "definition", "use": "result",
+                                                              "need": "fixture definition", "evidence": evidence}]
+                                            if ident == "entry" else []},
+                                   "info": {"callees": [{"call_id": key, "pre_condition": "true",
+                                                         "post_condition": "returns one"}
+                                                        for key in task["outgoing"]]}})
+                if task["kind"] == "compare_call":
+                    self.assertIn("undetermined environmental or", prompt)
+                    self.assertIn("concrete reachable call", prompt)
+                    self.assertIn("success need not be guaranteed", prompt)
+                    line = task["outgoing"][task["call_id"]]["location"]["line"]
+                    if line == 2:
+                        return finish({"verdict": "UNKNOWN", "reason": "environment premise is missing",
+                                       "prior_call_dependencies": []})
+                    if line == 3:
+                        return finish({"verdict": "MISMATCH",
+                                       "reason": "reachable helper(0) fails the stated nonzero precondition",
+                                       "prior_call_dependencies": []})
+                    return " " * 100_001
+                self.assertIn("both success and failure when allowed", prompt)
+                self.assertIn("both the function preconditions", prompt)
+                return finish({"verdict": "MATCH", "reason": "returns one"})
+            return model
+
+        self.factory = factory
+        state = self.run_stage()
+        draft = state["function_records"]["entry"]["draft"]
+        self.assertEqual(draft["cases"][0]["ensure"], "returns one")
+        self.assertEqual({row["status"] for row in state["functions"].values()}, {"approved"})
+        self.assertTrue(all("call_checks" not in row for row in state["functions"].values()))
+        self.assertEqual(state["status"], "partial")
+        checks = state["call_checks"]
+        ids = {call["location"]["line"]: key for key, call in state["calls"].items()}
+        self.assertEqual((checks[ids[2]]["status"], checks[ids[2]]["review_state"]), ("unknown", "reviewed"))
+        self.assertEqual((checks[ids[3]]["status"], checks[ids[3]]["review_state"]), ("conflict", "reviewed"))
+        self.assertEqual((checks[ids[4]]["status"], checks[ids[4]]["review_state"]), ("pending", "failed"))
+        self.assertTrue(all(row["requirement"]["needed"] == "returns one"
+                            for row in state["call_records"].values()))
+        handoff = load_evidence(self.output / "stage2.json")
+        need, = handoff.needs.values()
+        self.assertEqual(need["status"], "approved")
+        self.assertEqual(need["conflicting_call_ids"], [ids[3]])
+        self.assertCountEqual(need["unverified_dependencies"], ids.values())
+        self.assertEqual({row["call_id"]: [saved["check"] for saved in row["checks"]] for row in need["calls"]},
+                         {key: [check] for key, check in checks.items()})
+        self.assertEqual(self.run_stage(resume=True), state)
+
+    def test_fm_call_review_tracks_actual_prior_use_across_revisions(self):
+        self.function("entry", ["int entry(void) {", "    int resource = acquire();",
+                                "    if (resource < 0) return -1;", "    try_log();",
+                                "    return use(resource);", "}"])
+        for name in ("acquire", "try_log", "use"):
+            self.function(name, ["int " + name + "(void) { return 1; }"])
+        for name, line in (("acquire", 2), ("try_log", 4), ("use", 5)):
+            self.edge("entry", name, line)
+        self.prepare()
+        original = self.factory
+        comparisons = []
+
+        def factory(role, ident):
+            fallback = original(role, ident)
+
+            def model(messages, *, timeout):
+                packet = json.loads(messages[1]["content"])
+                task = packet["task"]
+                if task["kind"] != "compare_call":
+                    return fallback(messages, timeout)
+                key = task["call_id"]
+                audit = packet["audit_calls"][key]
+                callee = audit["call"]["callee"]
+                comparisons.append(callee)
+                prior = [key for key in audit["prior_calls"]
+                         if packet["prior_call_material"][key]["call"]["callee"] == "acquire"]
+                if callee == "use":
+                    self.assertEqual(len(prior), 1)
+                    return finish({"verdict": "MATCH", "reason": "use consumes acquire's successful result",
+                                   "prior_call_dependencies": prior})
+                return finish({"verdict": "MATCH", "reason": "the ignored logging attempt may fail" if callee
+                               == "try_log" else "caller returns on acquisition failure",
+                               "prior_call_dependencies": []})
+            return model
+
+        self.factory = factory
+        state = self.run_stage()
+        ids = {call["callee"]: key for key, call in state["calls"].items()}
+        self.assertEqual(state["call_checks"][ids["try_log"]]["prior_call_dependencies"], [])
+        self.assertEqual(state["call_checks"][ids["use"]]["prior_call_dependencies"], [ids["acquire"]])
+        self.assertEqual(state["status"], "completed")
+
+        for callee, expected in (("try_log", {"try_log"}), ("acquire", {"acquire", "use"})):
+            with self.subTest(callee=callee):
+                state["function_records"][callee]["body_review"]["reason"] = "a revised provider review"
+                (self.output / "stage2.json").write_text(json.dumps(state))
+                comparisons.clear()
+                state = self.run_stage(resume=True)
+                self.assertEqual(set(comparisons), expected)
+                self.assertEqual(state["call_checks"][ids["use"]]["status"], "compatible")
+
+    def test_parallel_comparison_keeps_report_that_does_not_use_new_prior_check(self):
+        self.set_up_calls()
+        original = self.factory
+        lines = []
+
+        def factory(role, ident):
+            fallback = original(role, ident)
+
+            def model(messages, *, timeout):
+                packet = json.loads(messages[1]["content"])
+                task = packet["task"]
+                if task["kind"] != "compare_call":
+                    return fallback(messages, timeout)
+                lines.append(task["outgoing"][task["call_id"]]["location"]["line"])
+                return finish({"verdict": "MATCH", "reason": "the calls are independent",
+                               "prior_call_dependencies": []})
+            return model
+
+        def batch(execute, state, scheduler, factory, guide, timeout, max_chars, save_progress):
+            pending = list(state["run"]["pending"].values())
+            if pending[0]["kind"] == "compare_call":
+                pending.sort(key=lambda task: state["calls"][task["call_id"]]["location"]["line"])
+            else:
+                pending = pending[:1]
+            return [(task, execute(task, state, scheduler, factory, guide, timeout, max_chars))
+                    for task in pending]
+
+        self.factory = factory
+        state = self.run_stage(execute_batch=batch)
+        self.assertEqual(lines, [2, 3])
+        self.assertEqual(state["status"], "completed")
+
     def test_first_draft_deadline_survives_resume_and_other_functions_continue(self):
         import time
         from unittest.mock import patch
@@ -240,7 +394,8 @@ class IncrementalScheduleTests(unittest.TestCase):
         self.assertEqual(review["audit_calls"], {})
         self.assertEqual(len(review["drafts"]["entry"]["call_requirements"]), 2)
         self.assertEqual(first["functions"]["entry"]["body_review"]["status"], "approved")
-        self.assertTrue(all(c["status"] == "unknown" for c in first["functions"]["entry"]["call_checks"].values()))
+        self.assertTrue(all(c["review_state"] == "unreviewed" for c in first["call_checks"].values()))
+        self.assertTrue(all(c["status"] == "pending" for c in first["call_checks"].values()))
         self.events.clear()
         self.run_stage(top_level_spec=[spec], resume=True)
         child = next(e[4] for e in self.events if e[1:3] == ("generate", "helper"))
@@ -321,8 +476,9 @@ class IncrementalScheduleTests(unittest.TestCase):
         checkpoint = json.loads(state_path.read_text())
         changed, = (key for key, call in checkpoint["calls"].items() if call["callee"] == "leaf_a")
         self.assertTrue(checkpoint["call_records"][changed]["refresh_after_body_change"])
-        self.assertEqual(checkpoint["functions"]["helper"]["call_checks"][changed]["status"], "unknown")
-        self.assertIn(changed, checkpoint["functions"]["helper"]["unverified_dependencies"])
+        self.assertEqual(checkpoint["call_checks"][changed]["status"], "pending")
+        self.assertEqual(checkpoint["call_checks"][changed]["review_state"], "stale")
+        self.assertEqual(checkpoint["functions"]["helper"]["status"], "approved")
         self.interrupt = None
         state = self.run_stage(resume=True)
         self.assertEqual(state["status"], "completed")
@@ -354,10 +510,10 @@ class IncrementalScheduleTests(unittest.TestCase):
         leaf, = (key for key, call in state["calls"].items() if call["callee"] == "leaf_a")
         self.assertEqual(row["draft"]["cases"][0]["ensure"], "normal return")
         self.assertEqual(row["repair_issue"]["new_call_conflicts"], [leaf])
-        self.assertEqual(state["functions"]["helper"]["call_checks"][leaf]["status"], "compatible")
+        self.assertEqual(state["call_checks"][leaf]["status"], "compatible")
         self.assertEqual(state["status"], "partial")
 
-    def test_discovery_gap_keeps_owner_conditional_and_links_stage_three_evidence(self):
+    def test_discovery_gap_preserves_body_approval_and_links_stage_three_evidence(self):
         self.function("entry", ["int entry(void) {", "    return callback();", "}"])
         self.function("helper", ["int helper(void) { return __builtin_constant_p(1); }"])
         ids, units = {}, []
@@ -389,18 +545,18 @@ class IncrementalScheduleTests(unittest.TestCase):
         self.assertEqual(gap["site_id"], "entry-site")
         self.assertEqual(gap["kind"], "runtime_source")
         self.assertEqual(state["functions"][entry]["body_review"]["status"], "approved")
-        self.assertEqual(state["functions"][entry]["status"], "conditional")
+        self.assertEqual(state["functions"][entry]["status"], "approved")
         self.assertEqual(state["functions"][entry]["unverified_dependencies"], [gap["gap_id"]])
-        self.assertIn(gap["gap_id"], state["functions"][entry]["reason"])
         self.assertEqual(state["run"]["discovery"][helper]["gaps"][0]["kind"], "compiler_builtin")
         self.assertEqual(state["functions"][helper]["status"], "approved")
         self.assertEqual(state["functions"][helper]["unverified_dependencies"], [])
         self.assertEqual(state["status"], "partial")
         handoff = load_evidence(self.output / "stage2.json")
         need, = handoff.needs.values()
-        self.assertEqual(need["unverified_dependencies"], [gap["gap_id"]])
+        self.assertIn(gap["gap_id"], need["unverified_dependencies"])
         packet = handoff.for_need(need["id"])
         self.assertEqual(packet["analysis_gaps"], [gap])
+        self.assertEqual(packet["function_coverage"], state["functions"][entry]["function_coverage"])
         ref, = gap["evidence"]
         self.assertTrue(any(row["path"] == ref["path"] and row["start_line"] == ref["start"]
                             and row["end_line"] == ref["end"] for row in packet["sources"]))
