@@ -137,131 +137,17 @@ result = analyze(
 
 ## 阶段二 自然语言规约生成
 
-阶段二读取阶段一的结果及源码副本。它按调用者优先顺序调度，以单个函数或调用点为写入单位。新增调用边后重算可达范围和递归分量。生成和独立审核使用 [规约书写规范](SPECIFICATION_WRITING_GUIDE.md)。
-
-### 独立开发入口 stage2_next
-
-新版在单独目录开发，通过 `python3 -m stage2_next --stage1 <stage1.json> --top-level-spec <文件> --output <新运行目录>` 运行；原 `python3 -m stage2` 仍指向原实现。新版按[精简开发方案](STAGE2_SIMPLIFIED_DEVELOPMENT_PLAN.md)先完成本轮范围的补边，再冻结工作图。函数按上层先、下层后起草；每份初稿给出最小 spec 和对直接下层的供需。一次函数审核同时判断上层够用性和实现可兑现性，修订只改自身 spec；本地冲突保留供需来源。输出保留位置及阶段三所需的材料定位信息。独立调用点核对和向上修订属于旧入口。
-
-`--first-draft-seconds` 控制单函数首次补边与写作的累计活动预算，默认为 720 秒。`--workers` 默认 3。使用同一输入、模型与调度配置追加 `--resume` 可恢复已冻结的工作图、供需和首稿余额。新运行使用空目录或由命令创建目录。输出 `stage2.json` 包含函数局部裁决、候选或已通过的正文、下层供需、补边、覆盖信息和任务耗时。阶段三读取其中的兼容交付，独立调用点审核没有裁决记录。
-
-已发布的内建契约可用 `--contract-store` 指定。写作、修订、审核使用同一绑定版本。公共规则的新建、独立审定和发布仍由原有规约表维护流程办理。下面的增量调度和接口说明描述旧入口。
-
-### 命令行与 Python 入口
+正式入口为 `python3 -m stage2`，Python 入口为 `stage2.pipeline.run`。阶段二按[精简开发方案](STAGE2_SIMPLIFIED_DEVELOPMENT_PLAN.md)在本轮范围内先补边，再冻结工作图。写作按上层供需起草最小 spec；函数审核一次核对上层够用性和本地实现，修订仅改变当前函数正文。
 
 ```bash
-python3 -m stage2 --stage1 runs/graph/stage1.json --output runs/specs
+python3 -m stage2 --stage1 runs/graph/stage1.json --top-level-spec docs/top-level.md --output runs/specs
 ```
 
-续跑时使用同一运行目录和输入，在原命令追加 `--resume`。阶段一目录须保留 `stage1.json` 和 `project/`。阶段二输出目录须位于阶段一目录和材料目录之外。
-
-| 参数 | 用途 |
-| --- | --- |
-| `--stage1`、`--output` | 分别指定阶段一的 JSON 文件和阶段二运行目录 |
-| `--reuse-contracts` | 可选 JSON 文件，按阶段一的复用函数 ID 定位既有契约 |
-| `--background` | 可重复。提供背景、需求或领域知识文件或目录 |
-| `--top-level-spec` | 可重复。显式顶层要求进入写作和审核材料，路径及内容摘要参与续跑校验 |
-| `--stop-after-functions` | 限制本运行累计接纳的函数数；到达上限后完成已接纳函数的修订和调用检查，续跑时可调高或取消上限 |
-| `--model`、`--reasoning-effort` | 传给沿用旧版实现的 Codex CLI 后端 |
-| `--timeout`、`--context-chars`、`--max-revisions` | 分别为每次生成或审核会话的超时、字符预算和修订额度。默认为 600 秒、100000 字符和 1 轮 |
-| `--resume` | 从已写入的结果继续处理 |
-
-CLI 需要已登录的 Codex CLI 和旧版后端要求的 WSL 隔离环境。新运行在首次模型会话前保存初始状态。模型调用失败可在问题排除后续跑。同一目录由一个进程写入。Python 入口为 `stage2.pipeline.run`。它接受 `stage1_result`、`output`、`model_factory` 及上述可选输入，返回与 `stage2.json` 相同的字典。`model_factory(role, task_id)` 返回 `model(messages, timeout=...)`，角色为 `edge`、`write` 或 `review`。
-
-进程退出码 0 表示完成，2 表示有条件结果或受阻项，1 表示输入或运行失败，130 表示手动中断。参数用法错误也由 argparse 返回 2，可用 `stage2.json` 的存在和其中的状态区分。
-
-### 复用契约与材料
-
-复用契约映射示例。
-
-```json
-{
-  "fn-实际使用的函数ID": {
-    "path": "reference-contracts.c",
-    "start": 12,
-    "end": 21
-  }
-}
-```
-
-路径相对于映射文件，行号从 1 开始并包含末行。同一调用位置若对应多个可能目标，分别审核对应要求。已定位的复用契约原文随调用方任务交付。缺少映射的复用调用保留为待确认。阶段一登记的其他参考材料及 `--background` 输入可以通过只读工具按需使用。阶段二检查阶段一源码摘要，续跑时还比较背景、参考材料、契约配置、提示版本及模型设置。
-
-### 交给阶段三的产物
-
-`stage2.json` 是续跑文件和对外交付。供阶段三读取的 `schema_version` 为 1，增量调度检查点另有 `checkpoint_version: 2`。历史文件可由阶段三导入，旧格式续跑需另开运行目录。当前调度规则版本为 3，按较早规则生成的文件需另开目录重跑，原文件仍可供阶段三读取。
-
-| 字段 | 含义 |
-| --- | --- |
-| `status` | `in_progress` 为尚有任务，`completed` 为范围内任务完成，`partial` 为留有条件结果、阻断或分析缺口 |
-| `stage1_result`、`identity` | 阶段一入口位置和输入、材料及规则摘要 |
-| `scope`、`accepted_edges` | 当前待证明范围及首次补边按来源证据提交的候选边。原阶段一图仍是基础数据 |
-| `calls` | 按 `call_id` 查找调用者、候选目标、调用位置和类型 |
-| `functions` | 按函数 ID 查找 `draft`、正文审核 `body_review`、最终状态、审核理由 `reason`、未验证依赖和逐调用点 `call_checks` |
-| `analysis_gaps`、`analysis_translation_failures` | 所选范围内带来的分析缺口和阶段一编译单元解析失败 |
-| `external_materials` | 本轮引用的库外文件和已映射的复用契约文件，按材料别名记录实际路径与摘要 |
-| `formal_call_validation` | 固定为 `not_run`，供后续 QCP 验证区分实际调用检查 |
-
-`draft` 包含目的、符号、命名规约 `cases`、假设、未覆盖行为、出处、`call_requirements` 和 `common_needs`。严重缺少材料或达到预算的函数可只有受阻记录。阶段三导入有草稿的函数及其 `common_needs`，保留审核状态和未验证依赖，并记录缺少草稿的函数及原因。公共内容需求带有类别、使用位置、所需性质和阅读证据。证据的 `project/…` 路径相对于阶段一运行目录，其余别名通过 `external_materials` 查找原文。调用契约检查在相关审核中完成。调用点在 `call_records` 中有一份有效记录。兼容视图按同一 `call_id` 向两个端点导出，下游统计调用数时按 ID 去重。
-
-### 正文审核与最终状态
-
-有独立正文审核结果时，在 `functions[function_id]` 保存 `body_review`。`status` 表示最终状态，供阶段三读取。预算耗尽等原因导致函数尚未完成正文审核时，仅保留受阻记录。
-
-| 字段 | 约定 |
-| --- | --- |
-| `body_review.status`、`body_review.reason` | 独立审核者对当前草稿的结论和理由，状态沿用 `approved / conditional / blocked` |
-| `body_review.open_obligations[]` | 每项只含 `case`（草稿中已有的场景名）、`guarantee`（受影响的具体保证）、`missing`（尚待核实的责任或证据）。没有此类义务时为空数组 |
-
-- **生成与审核协议。** `stage2.exchange.SCOPED_WRITER` 和 `SCOPED_REVIEWER` 区分调用方合法输入、适用的接口契约和待核实的内部依赖。审核返回的逐函数行包含 `open_obligations`。逐调用行使用 `call_id / status / reason`，并可附局部对照 `local_match`，已知冲突的理由需指向调用位置、违反的契约条款及证据。仅缺证据时记录 `unknown`。
-- **结构校验。** `validate_review` 根据本次受审草稿核对场景名，并检查保证和缺口描述非空。`approved` 的未决事项为空，`conditional` 至少列出一项。审核者判断证据能否支持语义结论，程序校验其记录结构。
-- **状态汇总。** `IncrementalSchedule.export` 汇总当前正文审核、直接入边和出边的有效检查及源码分析状态。调用冲突使最终状态为 `blocked`；正文已批准但仍有待确认调用，或源码分析使用语法回退时，最终状态为 `conditional`。过期或缺少当前依据的检查对外显示为 `unknown`，原始检查及依据在检查点可查。
-- **旧结果与续跑。** 历史文件缺少 `body_review` 时，可继续读取原最终状态，无法从中恢复的正文意见留空。审核提示摘要属于续跑身份，新口径使用新运行目录；同一口径下中断恢复应保留已审核的正文及未决事项。验收案例见[开发方案第 5.6 节](WHOLE_LIBRARY_DEVELOPMENT_DRAFT.md#56-开发顺序与验收)。
-
-### 按调用者需求保存局部对照
-
-继续以 `draft.call_requirements[*].call_id` 关联图中的调用。生成器提交 `condition / available / needed`，调度器向被调方交付每个调用者的原始需求。审核时把该需求、相应命名场景、已引用的前序调用保证和源码位置放在同一份审核材料中。按实际路径选取相关材料，避免将整个调用链的规约重复塞给模型。
-
-`call_checks[call_id]` 可保存 `local_match`，供人和下游区分下面几种结论。现有 `status` 继续表示综合调用状态。
-
-| 局部结论 | 判断条件 | 综合调用状态 |
-| --- | --- | --- |
-| 无条件匹配 | 在该调用的合法场景内，两向对照均成立，相关保证均有适用依据 | `compatible` |
-| 有条件匹配 | 两向对照均可给出推导，且每项尚未兑现的保证都能指向具体提供方和条款 | 义务仍开放时为 `unknown` |
-| 局部证据不足 | 实参、路径、入口资源或返回保证存在具体缺口，现有条款不足以完成对照 | `unknown` |
-| 已证冲突 | 有证据表明某个可达场景违反具体条款 | `conflict` |
-
-`local_match.status` 按上表依次使用 `unconditional / conditional / insufficient / conflict`。`cases` 各项记录被调方场景 `case`、入口 `entry`、出口 `exit` 和源码区间 `evidence`。接口没有命名场景时 `case` 为 `null`。已支持的前序保证写入 `providers`，开放义务写入 `obligations`，证据缺口写入 `gaps`。`caller_premises` 可引用调用方场景的入口条款或规约中的假设。`gap_calls` 可标记缺少保证的前序调用 ID，供后续补证时定位。条件匹配另记保证提供方、保证内容及出处：前序调用引用实际 `call_id` 和相应场景；被调方自身尚未核实的保证可引用其函数、场景与 `body_review.open_obligations` 中的条款。来源无法定位时记录具体缺口。调用有多个可达分支时保留分支差异；已证冲突优先，尚有未覆盖分支时不能宣称整条调用匹配。
-
-`stage2.exchange` 负责生成与审核协议及引用校验，`stage2.packets` 组装角色材料，`stage2.incremental_schedule` 维护依据版本与依赖，`stage2.pipeline` 保存结果。提供方的需求、规约、正文审核或所引用的接口版本变化时，重新核对受影响的调用。旧检查点缺少局部对照时保留原状态，不从 `unknown` 反推出局部结论。阶段三继续按原综合状态和未决依赖使用阶段二结果。
-
-### 调度与角色接口
-
-| 模块 | 输入与提交结果 |
-| --- | --- |
-| `stage2.pipeline.run`、`incremental_schedule.IncrementalSchedule` | 读取阶段一、材料版本和检查点。`next_task` 选择一个有当前依据的任务，`commit_result` 校验任务身份并提交。写盘同时保留有效版本、待审候选和派生待办。 |
-| `stage2.edge_discovery`、`stage2.edge_trace` | 首次到达函数时，独立角色读取调用位置及来源链，提交有根据的绑定和开放项。调度器校验证据、记录完成标志并扩展图。零条新增也可完成。 |
-| `stage2.incremental_roles`、`stage2.packets` | 写作角色分别生成整份草稿、修订正文或仅修订一个调用需求。审核角色分别审核正文、审核定点修订或比较一条调用。两者各有独立的源码交付和引用记录。头文件函数关联大量翻译单元时，角色可以用 `get_compilation_context` 按返回的游标取得本任务的编译参数。 |
-| `stage2.incremental_schedule.IncrementalSchedule.export` | 从 `function_records`、`call_records` 和 `run` 导出阶段三使用的 `functions`、`calls` 等字段。续跑以检查点的有效版本为准。 |
-
-补边按来源链判定。例如，一个函数指针在两个条件分支分别注册了不同目标。如果只读到了调用位置和第一个分支的注册语句，只有证据完整的来源链可被采纳。第二个分支的必要位置缺失、越界或无法读取时，保留该分支的分析缺口 `trace_source_unavailable`。单条来源链超过交付预算时，工具可以继续交付其他目标；对超长源码行可分段读完，再查询该绑定。调度器在 `run.discovery[函数 ID].gaps` 保存详情，并在 `run.overlay` 保存实际补入的边。尚未解决的缺口有稳定的 `gap_id`，经 `analysis_gaps` 和该函数的 `unverified_dependencies` 交给阶段三；正文已批准时，该函数最终状态仍为 `conditional`。
-
-当一条调用需求需要修改时，候选按 `call_id` 绑定。审核者需要同时复核 caller 原有保证和该调用点。通过后写回需求、调用检查与正文审核。若确需修改正文，则重新核对直接调用者及该函数的出边需求。无新差异时停止传播。显式顶层保证与实现冲突时保留分歧。阶段三读取自然语言结论时仍须区分正文状态、逐调用点证据和最终状态。
-
-回归矩阵、运行命令和实测界限见[阶段二开发与验收计划](STAGE2_DEVELOPMENT_PLAN.md)。
-
-### C 标准库与编译器内建操作的增量规约表
-
-维护目录为 [stage2/contracts](stage2/contracts/README.md)。阶段一提供 `compiler_builtin` 身份，阶段二按调用 ID、实际操作名和编译配置查表。默认表为空。普通外部函数和项目同名定义沿用既有流程。旧阶段一结果若将内建操作记为未解析调用，需用修复后的阶段一重新识别。
-
-| 工具 | 可调用角色 | 输入与结果 |
-|---|---|---|
-| `lookup_contract` | 写作、审核 | 输入当前任务的 `call_id` 或 `call_ids`；命中时返回条目、操作、版本和规约正文摘要，同一批查询按正文去重。未命中区分缺少条目、配置不符和配置未知。 |
-| `propose_contract_change` | 写作 | 输入已查询的调用 ID、基础版本、依据、理由和完整候选规约，返回提案 ID。修改时保留同条目内的已有操作。 |
-| `review_contract_change` | 单独派发的规约表审核 | 审核者看到原文、候选正文、触发位置和配置，返回批准或退回及理由。批准时检查基础版本，退回时把意见送回写作者。 |
-
-函数审核使用写作者最后查到的已批准版本。对该调用的检查结果保存 `contract_lookup`；命中时还保存 `contract`，含条目 ID、版本、摘要、操作和配置。审核人员逐个核对每个调用点的前提和效果，也需检查跨调用条件。未识别的接口或未查到适用规约时保留证据缺口。
-
-每次运行在输出目录生成 `contract-changes.json`。其中 `approved_changes` 是实际批准数量，`events` 给出每项提案的新增或修改类型、基础和候选版本、正文前后对比、调用点、理由及最终状态。无提案时返回空列表。检查点保存日志路径和规约库位置，已完成的审核保留当时的版本。命令行的 `--contract-store` 可指定独立实验库。
+- `--stop-after-functions` 指定本轮函数上限；`--workers` 默认 3。
+- `--first-draft-seconds` 默认 720，累计单函数首次补边与写作的活动时间。模型、任务超时和本地修订次数可由 CLI 指定。
+- `--background`、`--reuse-contracts`、`--contract-store` 分别指定补充材料、复用接口和内建契约。函数写作、修订及审核共用绑定的内建规则版本。
+- 新运行使用空输出目录。以同一输入、规则版本和运行设置追加 `--resume` 可续跑。本次替换前的检查点保留作历史读取；需继续原实验时使用生成它的代码版本。
+- `stage2.json` 按函数交付 spec、下层供需、审核状态及理由，并保留位置、材料引用和未决事项。任务记录见 `run.events`。阶段三继续支持读取历史交付。
 
 ## 阶段三 参考检索与公共内容生成
 

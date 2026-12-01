@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 from stage1.graph import function_id
 from stage1.inputs import sha256
-from stage2_next.discovery import Discovery, discover
-from stage2_next.inputs import Materials
-from stage2_next.preprocessing import CLANG
+from stage2.discovery import Discovery, discover
+from stage2.inputs import Materials
+from stage2.preprocessing import CLANG
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -73,7 +73,7 @@ class DiscoveryTests(unittest.TestCase):
         units = self.indexed_calls(entry, release)
         text = "void release(void) {}\nvoid entry(void) { release(); }\n"
         materials = self.material(text, indexed=units)
-        with patch("stage2_next.discovery.source_syntax", return_value=([[2, 20, "release"]], [])):
+        with patch("stage2.discovery.source_syntax", return_value=([[2, 20, "release"]], [])):
             result = discover(self.task(), self.nodes, materials, None, "", 1, 12000)
         edge, = result["proposals"]
         self.assertEqual(edge["callee"], self.identifiers["release"])
@@ -85,7 +85,7 @@ class DiscoveryTests(unittest.TestCase):
         units = self.indexed_calls(entry, release, partial=True)
         text = "void release(void) {}\nvoid entry(void) { (flag ? release : pointer)(); }\n"
         materials = self.material(text, indexed=units)
-        with patch("stage2_next.discovery.source_syntax", return_value=([[2, 20, "(flag ? release : pointer)"]], [])):
+        with patch("stage2.discovery.source_syntax", return_value=([[2, 20, "(flag ? release : pointer)"]], [])):
             session = Discovery(self.task(), self.nodes, materials)
         result = session.validate({"site_results": [{"site_id": "clang-site", "status": "complete",
                                     "reason": "one branch established", "evidence": ["body"]}]}, [session.body])
@@ -96,7 +96,7 @@ class DiscoveryTests(unittest.TestCase):
     def test_source_only_confirms_direct_recursion_from_its_definition(self):
         self.function("entry", 1)
         materials = self.material("void entry(void) { entry(); }\n")
-        with patch("stage2_next.discovery.source_syntax", return_value=([[1, 20, "entry"]], [])):
+        with patch("stage2.discovery.source_syntax", return_value=([[1, 20, "entry"]], [])):
             session = Discovery(self.task(), self.nodes, materials)
         source_id, = session.sites
         report = {"source_candidates": [{"site_id": source_id, "callee": self.identifiers["entry"],
@@ -124,7 +124,7 @@ class DiscoveryTests(unittest.TestCase):
         forward = {"path": self.alias, "start": 1, "end": 2}
         declared_at = {"path": self.alias, "start": 1, "end": 1}
         target = {"path": self.alias, "start": 3, "end": 3}
-        with patch("stage2_next.discovery.source_syntax", return_value=([[4, 20, "release"]], [])):
+        with patch("stage2.discovery.source_syntax", return_value=([[4, 20, "release"]], [])):
             session = Discovery(self.task(), self.nodes, materials)
             site, = session.sites
             for already_cited in ([], [declared_at]):
@@ -173,7 +173,7 @@ class DiscoveryTests(unittest.TestCase):
         )
         syntax = [[7, 5, "LEAVE"], [8, 5, "callback"]]
         for mode in (0, 1):
-            with self.subTest(mode=mode), patch("stage2_next.discovery.source_syntax", return_value=(syntax, [])):
+            with self.subTest(mode=mode), patch("stage2.discovery.source_syntax", return_value=(syntax, [])):
                 materials = self.material(source, compiler_flags=[f"-DMODE={mode}"])
                 session = Discovery(self.task(), self.nodes, materials)
                 sites = {row["location"]["line"]: (key, row) for key, row in session.sites.items()}
@@ -213,7 +213,7 @@ class DiscoveryTests(unittest.TestCase):
         materials = self.material(text, compiler_flags=[])
         outgoing = {"call": {"caller": node["id"], "callee": None, "kind": "unresolved",
                              "location": {"path": self.alias, "line": 4, "column": 5}}}
-        with patch("stage2_next.discovery.source_syntax", return_value=(syntax, [])):
+        with patch("stage2.discovery.source_syntax", return_value=(syntax, [])):
             session = Discovery(self.task(outgoing), self.nodes, materials)
         self.assertEqual([row["status"] for row in session.sites.values()], ["unresolved"] * 3)
 
@@ -221,7 +221,7 @@ class DiscoveryTests(unittest.TestCase):
         self.function("entry", 2)
         self.function("release", 1)
         materials = self.material("void release(void) {}\nvoid entry(void) { release(); }\n")
-        with patch("stage2_next.discovery.source_syntax", return_value=([[2, 20, "release"]], [])):
+        with patch("stage2.discovery.source_syntax", return_value=([[2, 20, "release"]], [])):
             session = Discovery(self.task(), self.nodes, materials)
         key, = session.sites
         target = {"path": self.alias, "start": 1, "end": 1}

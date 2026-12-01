@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from stage1.graph import compute_scope
 from stage1.inputs import sha256
-from stage2_next.pipeline import run
+from stage2.pipeline import run
 from stage3.evidence import load_evidence
 
 
@@ -100,7 +100,7 @@ class PipelineTests(unittest.TestCase):
         discovery = {"sites": {"hook": {"status": "no_call", "location": {
             "path": "project/target/entry.c", "line": 2, "column": 5}}},
             "proposals": [], "gaps": [], "function_coverage": {"status": "complete"}}
-        with patch("stage2_next.discovery.discover", return_value=discovery):
+        with patch("stage2.discovery.discover", return_value=discovery):
             state = self.run_stage()
         self.assertEqual([row["location"]["column"] for row in state["calls"].values()], [13])
         self.assertEqual([row["location"]["site_id"] for row in state["analysis_gaps"]], ["callback"])
@@ -202,7 +202,7 @@ class PipelineTests(unittest.TestCase):
             return model
 
         self.factory = factory
-        with patch("stage2_next.discovery.source_syntax", side_effect=lambda path, _: (
+        with patch("stage2.discovery.source_syntax", side_effect=lambda path, _: (
                 ([[2, 12, "leaf"]] if path.name == "entry.c" else []), [])):
             state = self.run_stage()
         self.assertEqual(set(state["functions"]), {"entry", "leaf"})
@@ -216,7 +216,7 @@ class PipelineTests(unittest.TestCase):
         self.reviews["entry"] = "revise"
         binding = {"rules": {"digest": {"operations": {"op": {"requires": "x", "ensures": "y"}}}},
                    "calls": {"one": {"status": "matched", "version": 3}}, "gaps": []}
-        with patch("stage2_next.pipeline.BuiltinContracts.collect", return_value=binding) as collect:
+        with patch("stage2.pipeline.BuiltinContracts.collect", return_value=binding) as collect:
             result = self.run_stage()
         self.assertEqual(collect.call_count, 1)
         self.assertEqual([packet["builtins"] for kind, _, packet in self.events if kind != "discover"],

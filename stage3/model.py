@@ -2,7 +2,7 @@
 
 import json
 
-from stage2.codex_backend import (
+from .codex_backend import (
     BackendError,
     CodexModel,
     classify_failure,

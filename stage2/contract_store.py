@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import re
 
-from .schedule import digest
+from .inputs import digest
 from .storage import save
 
 

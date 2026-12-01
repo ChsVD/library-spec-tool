@@ -2,8 +2,7 @@
 
 from collections import Counter
 
-from stage2.exchange import rows, text
-from stage2.schedule import digest
+from stage2.inputs import digest
 
 from .exchange import location
 
@@ -13,6 +12,19 @@ COVERAGE = ("complete", "partial", "uncovered")
 DISPOSITIONS = ("direct_reference", "adaptation", "inspiration", "new_content", "gap")
 CHECKS = ("direction", "target_conditions", "dependencies", "content")
 DISCOVERY = ("list_files", "search_references", "list_entries", "related_entries")
+
+
+def text(record, key):
+    val = record.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{key} must be nonempty text")
+    return val
+
+def rows(record, key):
+    value = record.get(key)
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        raise ValueError(f"{key} must be a list of objects")
+    return value
 
 
 def strings(record, key, *, unique=False):

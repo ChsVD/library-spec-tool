@@ -1,1 +1,1 @@
-"""Natural-language contract generation for the selected proof scope."""
+"""Immutable-discovery, local-review stage two."""

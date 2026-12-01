@@ -95,7 +95,7 @@ def source_syntax(path, expected):
         python = Path(os.environ.get("LST_DEPS_ROOT", root)) / ".venv-graph/bin/python"
         if python.is_file():
             try:
-                proc = subprocess.run([str(python), "-m", "stage2_next.discovery"], cwd=root,
+                proc = subprocess.run([str(python), "-m", "stage2.discovery"], cwd=root,
                                       input=data, capture_output=True, check=True, timeout=30)
                 return json.loads(proc.stdout)
             except (OSError, subprocess.SubprocessError, ValueError):

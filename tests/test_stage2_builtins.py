@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from stage2_next.builtins import BuiltinContracts, compiler_profile, digest
+from stage2.builtins import BuiltinContracts, compiler_profile, digest
 
 
 class BuiltinTests(unittest.TestCase):

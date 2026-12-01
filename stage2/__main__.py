@@ -1,53 +1,94 @@
-"""Generate natural-language contracts from a v2 stage-one run."""
+"""Generate Chinese function contracts from a pinned stage-one snapshot."""
 import argparse
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
 
-from .codex_backend import CodexModel, model_preferences
 from .pipeline import run
-from .contract_store import DEFAULT_ROOT
+
+
+def codex_factory(model, effort, cli):
+    executable = shutil.which(cli)
+    if not executable:
+        raise ValueError(f"Codex CLI does not exist: {cli}")
+
+    def factory(role, ident):
+        def model_request(messages, *, timeout):
+            command = [executable, "exec", "--ephemeral", "--skip-git-repo-check",
+                       "--ignore-user-config", "--ignore-rules", "--json", "--sandbox", "read-only",
+                       "--model", model, "-c", f"model_reasoning_effort={json.dumps(effort)}",
+                       "-c", "model_providers.openai.supports_websockets=false", "-c", 'web_search="disabled"']
+            for feature in ("shell_tool", "apps", "plugins", "code_mode", "code_mode_host", "multi_agent"):
+                command += ["--disable", feature]
+            prompt = ("Return one JSON action for the supplied conversation. Use only its text tools.\n"
+                      + json.dumps(messages, ensure_ascii=False))
+            with TemporaryDirectory(prefix="stage2-next-codex-") as work:
+                work_arg = "C:/Windows/Temp" if executable.lower().endswith(".exe") and os.name != "nt" else work
+                with subprocess.Popen([*command, "-C", work_arg, "-"], cwd=work, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                                      errors="replace") as process:
+                    try:
+                        output, _ = process.communicate(prompt, timeout=timeout)
+                    except BaseException:
+                        process.kill()
+                        process.communicate()
+                        raise
+            events = []
+            for line in output.splitlines():
+                if line.startswith("{"):
+                    try:
+                        events.append(json.loads(line))
+                    except ValueError:
+                        continue
+            if (process.returncode or not any(e.get("type") == "turn.completed" for e in events)
+                    or any(e.get("type") == "turn.failed" for e in events)):
+                raise RuntimeError(f"Codex did not complete the {role} task; check CLI login and model access")
+            replies = [e["item"]["text"] for e in events if e.get("type") == "item.completed"
+                       and e.get("item", {}).get("type") == "agent_message"]
+            if not replies:
+                raise RuntimeError("Codex did not return a JSON message")
+            return replies[-1]
+        return model_request
+    return factory
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage1", required=True, help="stage1.json")
-    parser.add_argument("--output", required=True)
-    parser.add_argument("--reuse-contracts", help="JSON mapping of reuse function IDs to contract intervals")
-    parser.add_argument("--background", action="append", default=[], help="repeatable path to supporting materials")
-    parser.add_argument("--top-level-spec", action="append", default=[], help="repeatable path to explicit requirements")
-    parser.add_argument("--contract-store", default=DEFAULT_ROOT, help="shared builtin contracts directory")
-    parser.add_argument("--model")
-    parser.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh", "max"])
-    parser.add_argument("--timeout", type=float, default=600, help="seconds per model exchange")
-    parser.add_argument("--context-chars", type=int, default=100_000)
-    parser.add_argument("--max-revisions", type=int, default=1,
-                        help="maximum additional writes per function after the initial review")
-    parser.add_argument("--stop-after-functions", type=int,
-                        help="cap the total number of admitted functions across resumes; finish their pending repairs and comparisons")
+    parser.add_argument("--stage1", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--background", action="append", default=[])
+    parser.add_argument("--top-level-spec", action="append", default=[])
+    parser.add_argument("--reuse-contracts", type=Path)
+    parser.add_argument("--contract-store", type=Path)
+    parser.add_argument("--stop-after-functions", type=int)
+    parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--first-draft-seconds", type=float, default=720)
+    parser.add_argument("--timeout", type=float, default=1800)
+    parser.add_argument("--context-chars", type=int, default=140000)
+    parser.add_argument("--max-revisions", type=int, default=1)
+    parser.add_argument("--model", default="gpt-6.2-sol")
+    parser.add_argument("--reasoning-effort", default="high")
+    parser.add_argument("--codex-cli", default="codex")
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--import-checkpoint", help="import version 2 into a new run directory")
-    args = parser.parse_args(argv)
+    arguments = parser.parse_args(argv)
     try:
-        preferences = (model_preferences(Path.home() / ".codex")
-                       if args.model is None or args.reasoning_effort is None else {})
-        model = args.model or preferences.get("model")
-        effort = args.reasoning_effort or preferences.get("model_reasoning_effort")
-        # Initialize lazily so a completed run can be read without model access.
-        state = run(
-            stage1_result=args.stage1, output=args.output, reuse_contracts=args.reuse_contracts,
-            background=args.background, top_level_spec=args.top_level_spec, contract_store_root=args.contract_store,
-            resume=args.resume, import_checkpoint=args.import_checkpoint, timeout=args.timeout,
-            max_chars=args.context_chars, max_revisions=args.max_revisions,
-            stop_after_functions=args.stop_after_functions,
-            model_factory=lambda *_: CodexModel(model, reasoning_effort=effort),
-            model_identity={"backend": "codex", "model": model, "reasoning_effort": effort},
-        )
+        state = run(stage1_result=arguments.stage1, output=arguments.output, background=arguments.background,
+                    top_level_spec=arguments.top_level_spec, reuse_contracts=arguments.reuse_contracts,
+                    contract_store_root=arguments.contract_store, stop_after_functions=arguments.stop_after_functions,
+                    workers=arguments.workers, first_draft_seconds=arguments.first_draft_seconds,
+                    timeout=arguments.timeout, max_chars=arguments.context_chars, max_revisions=arguments.max_revisions,
+                    model_factory=codex_factory(arguments.model, arguments.reasoning_effort, arguments.codex_cli),
+                    model_identity={"backend": arguments.codex_cli, "model": arguments.model,
+                                    "reasoning_effort": arguments.reasoning_effort}, resume=arguments.resume)
     except KeyboardInterrupt:
-        parser.exit(130, "stage2 interrupted; resume with the same run directory and inputs\n")
-    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+        parser.exit(130, "stage2 interrupted; reuse the same inputs with --resume\n")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         parser.exit(1, f"stage2: {exc}\n")
     print(json.dumps({"status": state["status"], "functions": len(state["functions"]),
-                      "contract_changes": state["contract_changes"]}))
+                      "stop_reason": state["run"]["stop_reason"]}))
     return 2 if state["status"] == "partial" else 0
 
 

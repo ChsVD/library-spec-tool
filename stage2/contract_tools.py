@@ -3,7 +3,7 @@ import json
 from uuid import uuid4
 
 from .contract_store import ID_PATTERN, checked_text
-from .schedule import digest
+from .inputs import digest
 from .storage import save
 
 

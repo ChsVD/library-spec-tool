@@ -6,11 +6,14 @@ import json
 from pathlib import Path
 
 from stage1.inputs import sha256 as file_sha256
-from stage2.materials import MaterialReadError
-from stage2.reader import Reader
-from stage2.schedule import digest
+from .reader import Reader
+from stage2.inputs import digest
 
 from .offline import call_check_entries, unresolved_call_ids
+
+
+class MaterialReadError(ValueError):
+    """A task's required material cannot be delivered."""
 
 
 class EvidenceUnavailable(MaterialReadError):

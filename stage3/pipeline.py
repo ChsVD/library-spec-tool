@@ -7,10 +7,10 @@ import math
 import os
 from pathlib import Path
 
-from stage2.codex_backend import BackendError
-from stage2.materials import MaterialReadError
-from stage2.pipeline import save
-from stage2.schedule import digest
+from .codex_backend import BackendError
+from .evidence import MaterialReadError
+from stage2.storage import save
+from stage2.inputs import digest
 
 from .exchange import (
     ExchangeLimit, Limits, NeedBudget, REVIEWER, ReadTools, TOOLS, WRITER,
