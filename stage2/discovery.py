@@ -278,11 +278,10 @@ class Discovery:
         return {"caller": self.caller, "callee": callee, "site_id": key, **loc, "binding_kind": kind,
                 "condition": condition, "reason": reason, "evidence": evidence}
 
-    def initial(self, max_chars):
+    def initial(self):
         snippets, candidates = [], {}
         pending = {key: row for key, row in self.sites.items() if row["status"] not in CLOSED}
         names = {row.get("expression") for row in pending.values()}
-        budget = max_chars // 12
         for ident, node in self.nodes.items():
             if node["name"] not in names or node["status"] not in ("definition", "reference_declaration"):
                 continue
@@ -290,10 +289,6 @@ class Discovery:
             if loc["path"] not in self.materials.paths:
                 continue
             ref = self.materials.read(**at(loc), exact=True)
-            size = len(json.dumps(ref, ensure_ascii=False))
-            if budget < size:
-                continue
-            budget -= size
             snippets.append(ref)
             candidates[ident] = {"name": node["name"], "source": location(loc["path"], loc)}
         return pending, candidates, snippets
@@ -426,18 +421,21 @@ class Discovery:
         gaps = [{"caller": self.caller, "site_id": key, "kind": "unresolved", "location": row["location"],
                  "reason": row["reason"], "evidence": row["evidence"]}
                 for key, row in sites.items() if row["status"] not in CLOSED]
-        if not coverage or error:
+        if not coverage:
             gaps.append({"caller": self.caller, "site_id": None, "kind": "analysis_gap", "location": self.source,
-                         "reason": str(error) if error else "function_coverage_unverified", "evidence": []})
-        return {"proposals": list(proposals.values()), "gaps": gaps, "sites": sites,
+                         "reason": "function_coverage_unverified", "evidence": []})
+        result = {"proposals": list(proposals.values()), "gaps": gaps, "sites": sites,
                 "function_coverage": {"status": "complete" if coverage else "unverified",
                                      "evidence": [reference(self.body)] if coverage else []},
                 "material_warnings": [{"reason": self.warning}] if self.warning else [], "telemetry": []}
+        if error is not None:
+            result["runtime_error"] = str(error)
+        return result
 
 
-def discover(task, nodes, materials, factory, guide, timeout, max_chars, *, on_action=None):
+def discover(task, nodes, materials, factory, guide, timeout, max_chars=None, *, on_action=None):
     session = Discovery(task, nodes, materials)
-    pending, candidates, snippets = session.initial(max_chars)
+    pending, candidates, snippets = session.initial()
     if not pending and session.coverage:
         return session.result()
     ident = task["function_id"]
@@ -452,7 +450,7 @@ def discover(task, nodes, materials, factory, guide, timeout, max_chars, *, on_a
               "index_status": session.warning or "available"}
     try:
         result, telemetry = request(factory("edge", ident), PROMPT, packet, materials, session.validate,
-                                    timeout=timeout, max_chars=max_chars, initial_reads=[session.body, *snippets],
+                                    timeout=timeout, initial_reads=[session.body, *snippets],
                                     allowed_paths=[path for path in materials.paths if path.startswith("project/")],
                                     tools={"get_compilation_context": lambda action: materials.compilation_detail(node, action)},
                                     on_action=on_action)

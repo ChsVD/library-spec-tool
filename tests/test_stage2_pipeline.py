@@ -85,14 +85,29 @@ class PipelineTests(unittest.TestCase):
             if kind == "revise":
                 return finish({"spec": drafted})
             result = self.reviews.get(ident, "approved") if packet["spec"]["post_condition"] != "correct bytes" else "approved"
-            return finish({"status": result, "reason": "fixture reviewed",
-                           "issues": [] if result == "approved" else [
-                               {"clause": "post_condition", "detail": "supply consequence on legal fixture path",
-                                "call_ids": list(packet["incoming"])[:1]}]})
+            review = {"tag": packet["task"]["tag"], "status": result}
+            if result != "approved":
+                review["reason"] = "On a legal fixture path the result violates the necessary postcondition."
+            if result == "revise":
+                review["feedback"] = [{"kind": "own_spec", "target_function_id": ident, "call_ids": []}]
+            return finish({"results": {ident: review}})
         return model
 
     def run_stage(self, **options):
         return run(stage1_result=self.stage1, output=self.output, model_factory=self.factory, workers=1, **options)
+
+    def test_restart_from_frozen_keeps_graph_and_starts_all_drafts_again(self):
+        self.define("entry", ["int entry(void) { return 1; }"])
+        self.snapshot()
+        first = self.run_stage()
+        original = self.output / "stage2.json"
+        self.output = self.root / "new-specs"
+        self.events.clear()
+        second = self.run_stage(from_frozen=original)
+        self.assertEqual(first["run"]["graph_sha256"], second["run"]["graph_sha256"])
+        self.assertEqual(first["records"].keys(), second["records"].keys())
+        self.assertEqual([kind for kind, _, _ in self.events], ["write", "review"])
+        self.assertEqual(second["run"]["frozen_source_sha256"], sha256(original))
 
     def test_stages_two_and_three_accept_both_stage_one_formats(self):
         self.define("entry", ["int entry(void) { return 0; }"])
@@ -157,6 +172,27 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(writer["required_call_ids"], list(state["calls"]))
         self.assertEqual(state["accepted_edges"], {})
 
+    def test_partial_callback_target_and_open_site_survive_handoff(self):
+        self.define("entry", ["void entry(void (*cb)(void)) {", "    cb();", "}"])
+        self.define("leaf", ["void leaf(void) {}"])
+        self.snapshot()
+        snapshot = json.loads(self.stage1.read_bytes())
+        loc = {"path": "entry.c", "line": 2, "column": 5, "site_id": "callback"}
+        snapshot["graph"]["analysis_gaps"].append({"caller": "entry", "location": loc})
+        self.stage1.write_text(json.dumps(snapshot))
+        proposal = {**loc, "path": "project/target/entry.c", "caller": "entry", "callee": "leaf",
+                    "binding_kind": "indirect_bound", "reason": "one known callback"}
+        found = {"proposals": [proposal], "sites": {"callback": {"status": "partial"}},
+                 "gaps": [], "function_coverage": {"status": "complete"}}
+        with patch("stage2.discovery.discover", side_effect=[found, {"proposals": [], "sites": {}, "gaps": []}]):
+            state = self.run_stage()
+        restored, _ = read_stage2(self.output / "stage2.json")
+        self.assertEqual(restored, state)
+        self.assertEqual(list(restored["accepted_edges"].values()), [proposal])
+        self.assertEqual({(c["caller"], c["callee"]) for c in restored["calls"].values()},
+                         {("entry", "leaf"), ("entry", None)})
+        self.assertEqual(restored["analysis_gaps"], snapshot["graph"]["analysis_gaps"])
+
     def test_freeze_then_merge_multiple_supplies_and_only_revise_callee(self):
         self.define("entry", ["int entry(void) {", "    left();", "    return right();", "}"])
         self.define("left", ["int left(void) {", "    bottom();", "    return bottom();", "}"])
@@ -188,19 +224,43 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(not row["checks"] for row in need["calls"]))
         self.assertEqual(self.run_stage(resume=True), state)
 
-    def test_recursive_group_review_waits_for_peer_and_block_is_local(self):
+    def test_recursive_group_review_waits_for_peer_and_preserves_local_block(self):
         self.define("entry", ["int entry(void) {", "    return peer();", "}"])
         self.define("peer", ["int peer(void) {", "    return entry();", "}"])
         self.edge("entry", "peer", 2)
         self.edge("peer", "entry", 2)
         self.snapshot()
         self.reviews["peer"] = "blocked"
+        original = self.factory
+        batch_kinds = []
+
+        def batch_factory(role, lead):
+            def model(messages, *, timeout):
+                packet = json.loads(messages[1]["content"])
+                if "tasks" not in packet:
+                    return original(role, lead)(messages, timeout=timeout)
+                batch_kinds.append(role)
+                self.assertEqual({local["task"]["function_id"] for local in packet["tasks"]}, {"entry", "peer"})
+                rows = {}
+                for local in packet["tasks"]:
+                    task = local["task"]
+                    ident = task["function_id"]
+                    messages_for_fixture = [messages[0], {**messages[1], "content": json.dumps(local)}]
+                    row = json.loads(original(role, ident)(messages_for_fixture, timeout=timeout))["report"]
+                    if role == "review":
+                        row = row["results"][ident]
+                    row["tag"] = task["tag"]
+                    if role == "review":
+                        self.assertTrue(all(incoming["supply"] for incoming in local["incoming"].values()))
+                    rows[ident] = row
+                return finish({"results": rows})
+            return model
+
+        self.factory = batch_factory
         state = self.run_stage()
-        kinds = [kind for kind, _, _ in self.events]
-        self.assertEqual(kinds, ["discover", "discover", "write", "write", "review", "review"])
-        self.assertTrue(all(all(row["supply"] for row in packet["incoming"].values())
-                            for kind, _, packet in self.events if kind == "review"))
-        self.assertEqual(state["functions"]["entry"]["status"], "approved")
+        self.assertEqual(batch_kinds, ["write", "review"])
+        self.assertEqual(state["records"]["entry"]["status"], "approved")
+        self.assertEqual(state["functions"]["entry"]["status"], "conditional")
         self.assertEqual(state["functions"]["peer"]["status"], "blocked")
         self.assertEqual(state["status"], "partial")
 
@@ -212,7 +272,7 @@ class PipelineTests(unittest.TestCase):
         self.interrupt = ("review", "entry")
         with self.assertRaises(KeyboardInterrupt):
             self.run_stage()
-        recorded = json.loads((self.output / "stage2.json").read_text())
+        recorded, _ = read_stage2(self.output / "stage2.json")
         self.assertEqual(recorded["run"]["phase"], "writing")
         self.assertEqual(recorded["run"]["inflight"], [])
         self.interrupt = None
@@ -248,8 +308,10 @@ class PipelineTests(unittest.TestCase):
         path = self.output / "stage2.json"
         frozen, file_hash = read_stage2(path)
         self.assertEqual(file_hash, sha256(path))
-        self.assertEqual(frozen["schema_version"], 2)
-        self.assertEqual(frozen["checkpoint_version"], 2)
+        self.assertEqual(frozen["schema_version"], 4)
+        self.assertEqual(frozen["checkpoint_version"], 4)
+        physical = json.loads(path.read_bytes())
+        self.assertTrue({"scope", "calls", "analysis_gaps", "accepted_edges"}.isdisjoint(physical))
         saved = path.read_text()
         self.assertEqual(saved.count('"correct bytes"'), 1)
         self.assertEqual(saved.count('"16 writable bytes"'), 1)
@@ -258,9 +320,9 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(row["spec_version"], digest(row["spec"]))
         previous_version, = row["previous_specs"]
         self.assertEqual(row["previous_specs"][previous_version]["post_condition"], "returns normally")
-        self.assertEqual(row["review_spec_version"], previous_version)
-        self.assertEqual(row["rejected"][0]["spec_version"], previous_version)
-        self.assertNotIn("spec", row["rejected"][0])
+        self.assertEqual(row["reviews"][row["current_review_id"]]["spec_version"], previous_version)
+        self.assertEqual(next(iter(row["reviews"].values()))["spec_version"], previous_version)
+        self.assertNotIn("spec", next(iter(row["reviews"].values())))
         self.assertTrue({"draft", "candidate"}.isdisjoint(row))
         self.assertTrue({"draft", "spec", "supplies"}.isdisjoint(frozen["functions"]["entry"]))
 
@@ -270,7 +332,7 @@ class PipelineTests(unittest.TestCase):
         self.assertNotIn(("revise", "entry"), [(kind, ident) for kind, ident, _ in self.events])
         self.assertNotIn(("write", "entry"), [(kind, ident) for kind, ident, _ in self.events])
         revised = state["records"]["entry"]
-        self.assertEqual(revised["review_spec_version"], revised["spec_version"])
+        self.assertEqual(revised["reviews"][revised["current_review_id"]]["spec_version"], revised["spec_version"])
         self.assertEqual(revised["supplies"], row["supplies"])
         review = next(data for kind, ident, data in self.events if (kind, ident) == ("review", "entry"))
         self.assertEqual(review["spec"], revised["spec"])
@@ -298,14 +360,14 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(new_offline, old_offline)
 
         corrupted = json.loads(path.read_text())
-        corrupted["records"]["entry"]["rejected"][0]["spec_version"] = "missing version"
+        next(iter(corrupted["records"]["entry"]["reviews"].values()))["spec_version"] = "missing version"
         self.output = self.root / "corrupted"
         self.output.mkdir()
         corrupted_path = self.output / "stage2.json"
         corrupted_path.write_text(json.dumps(corrupted, indent=2))
         before = corrupted_path.read_bytes()
         self.events.clear()
-        with self.assertRaisesRegex(ValueError, "rejection references an unknown spec version"):
+        with self.assertRaisesRegex(ValueError, "review references an unknown spec"):
             self.run_stage(resume=True)
         self.assertEqual(self.events, [])
         self.assertEqual(corrupted_path.read_bytes(), before)
@@ -328,8 +390,9 @@ class PipelineTests(unittest.TestCase):
                         packet = json.loads(messages[1]["content"])
                         kind = packet["task"]["kind"]
                         if kind == "review":
-                            return finish({"status": "revise", "reason": "update result", "issues": [
-                                {"clause": "post_condition", "detail": "fixture requirement"}]})
+                            return finish({"results": {ident: {"tag": packet["task"]["tag"],
+                                "status": "revise", "reason": "update result for fixture requirement",
+                                "feedback": [{"kind": "own_spec", "target_function_id": ident, "call_ids": []}]}}})
                         if kind == "revise":
                             revisions += 1
                             body = packet["spec"]
@@ -347,8 +410,8 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(row["spec"]["post_condition"], "returns normally" if revisit else "correct bytes")
                 self.assertEqual(len(row["previous_specs"]), 1)
                 self.assertNotIn(row["spec_version"], row["previous_specs"])
-                self.assertTrue(all("spec" not in rejected for rejected in row["rejected"]))
-                self.assertEqual(row["rejected"][-1]["spec_version"], row["spec_version"])
+                self.assertTrue(all("spec" not in rejected for rejected in row["reviews"].values()))
+                self.assertEqual(row["reviews"][row["current_review_id"]]["spec_version"], row["spec_version"])
                 self.assertEqual(state["functions"]["entry"]["status"], "conditional")
                 self.assertEqual(read_stage2(self.output / "stage2.json")[0], state)
 
@@ -462,6 +525,52 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(parent["supply"])
         self.assertEqual(parent["caller"], "entry")
         self.assertIn("missing", parent)
+
+
+    def test_runtime_classification_distinguishes_model_failure_format_and_timeout(self):
+        self.define("entry", ["int entry(void) { return 0; }"])
+        self.snapshot()
+        original = self.factory
+        for failure, expected in [(RuntimeError("service unavailable"), "model_request_failure"),
+                                  (TimeoutError("service timeout"), "timeout"),
+                                  (None, "submission_format")]:
+            with self.subTest(expected=expected):
+                self.output = self.root / expected
+                def factory(role, ident):
+                    inner = original(role, ident)
+                    def model(messages, *, timeout):
+                        if role == "review":
+                            if failure is not None:
+                                raise failure
+                            packet = json.loads(messages[1]["content"])
+                            return finish({"results": {ident: {"tag": packet["task"]["tag"],
+                                "status": "approved", "evidence": "obsolete field"}}})
+                        return inner(messages, timeout=timeout)
+                    return model
+                self.factory = factory
+                state = self.run_stage()
+                self.assertEqual(state["run"]["phase"], "paused")
+                self.assertEqual(set(state["run"]["runtime_counts"]), {expected})
+                if expected == "submission_format":
+                    self.assertEqual(state["run"]["runtime_counts"][expected], 3)
+                    error, = state["records"]["entry"]["submission_errors"].values()
+                    self.assertIn("evidence", error["error"])
+
+
+    def test_worker_process_delivers_partial_results_before_final_aggregate(self):
+        from stage2.pipeline import execute_batch
+        def scripted(*args, on_partial=None):
+            on_partial({"partial": True, "values": {"accepted": {}}, "seconds": 0})
+            return {"values": {"accepted": {}}, "seconds": 0.01}
+        arguments = [([{"kind": "review"}], None, None, None, None, None, 2, None, 2)] * 2
+        deliveries = []
+        with patch("stage2.pipeline.perform", side_effect=scripted):
+            execute_batch(arguments, lambda index, result: deliveries.append((index, result)))
+        for index in (0, 1):
+            results = [result for received, result in deliveries if received == index]
+            self.assertEqual(len(results), 2)
+            self.assertTrue(results[0]["partial"])
+            self.assertNotIn("partial", results[1])
 
 
 if __name__ == "__main__":

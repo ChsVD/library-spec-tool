@@ -5,17 +5,17 @@ import json
 from pathlib import Path
 import sys
 
-from stage1.result import load_stage1
-from stage2.result import read_stage2
+from stage2.result import load_bound_graph, read_checkpoint, require_finished
 
 from .offline import commit_review, import_needs, stage2_summary
 from .references import ReferenceIndex
 
 
-def run(stage2_path, reference, fixture):
-    stage2, stage2_hash = read_stage2(stage2_path)
+def run(stage2_path, reference, fixture, stage1_result=None):
+    stage2, stage2_hash = read_checkpoint(stage2_path)
+    require_finished(stage2)
+    _, stage1, _ = load_bound_graph(stage2, stage2_path, stage1_result)
     needs = import_needs(stage2)
-    stage1 = load_stage1(Path(stage2["stage1_result"]))
     nodes = stage1["graph"]["nodes"]
     need, = (n for n in needs if n["ordinal"] == fixture["ordinal"]
              and nodes[n["function_id"]]["name"] == fixture["function"])
@@ -82,7 +82,7 @@ def main(argv=None):
             if args.resume or args.references or args.need_id or args.max_needs:
                 parser.error("offline fixture mode does not take production selection or resume options")
             fixture = json.loads(args.fixture.read_bytes())
-            result = run(args.stage2, args.reference, fixture)
+            result = run(args.stage2, args.reference, fixture, args.stage1)
             with args.output.open("x", encoding="utf-8") as stream:
                 json.dump(result, stream, ensure_ascii=False, indent=2)
                 stream.write("\n")

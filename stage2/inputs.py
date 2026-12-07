@@ -18,7 +18,18 @@ def relative(path):
     return result
 
 
-class Materials:
+class SnapshotPaths:
+    def __init__(self, stage1):
+        self.sources = {key: relative(row["snapshot_root"]).relative_to("project").as_posix()
+                        for key, row in stage1["libraries"].items()}
+
+    def alias(self, library, path):
+        if path.startswith("project/"):
+            return relative(path).as_posix()
+        return f"project/{self.sources[library]}/{relative(path).as_posix()}" if path else f"project/{self.sources[library]}/"
+
+
+class Materials(SnapshotPaths):
     def __init__(self, stage1_path, stage1, output, background, top_level, reuse):
         self.root = stage1_path.parent
         self.stage1 = stage1
@@ -26,8 +37,7 @@ class Materials:
         self.contracts, self.top_level, self.compile_args = {}, [], {}
         self.ambiguous = set()
         self.compile_files, self.compile_records = {}, {}
-        self.sources = {key: relative(row["snapshot_root"]).relative_to("project").as_posix()
-                        for key, row in stage1["libraries"].items()}
+        super().__init__(stage1)
         for row in stage1["provenance"]["snapshot_files"]:
             alias = "project/" + relative(row["path"]).as_posix()
             path = (self.root / alias).resolve(strict=True)
@@ -75,11 +85,6 @@ class Materials:
         self.paths[alias] = path
         self.digests[alias] = expected or sha256(path)
         return alias
-
-    def alias(self, library, path):
-        if path.startswith("project/"):
-            return relative(path).as_posix()
-        return f"project/{self.sources[library]}/{relative(path).as_posix()}" if path else f"project/{self.sources[library]}/"
 
     def lines(self, path):
         if path not in self.paths:
@@ -148,12 +153,10 @@ class Materials:
                     semantic.append(arg)
             key = digest(semantic)
             if key not in groups:
-                groups[key] = {"profile_id": key, "example": unit, "count": 0,
-                               "arguments": [arg[:300] for arg in semantic[:50]],
-                               "arguments_truncated": len(semantic) > 50 or any(len(arg) > 300 for arg in semantic)}
+                groups[key] = {"profile_id": key, "example": unit, "count": 0, "arguments": semantic}
             groups[key]["count"] += 1
         variants = list(groups.values())
-        return {"profiles": variants[:4], "profile_count": len(variants), "unavailable_units": unknown,
+        return {"profiles": variants, "profile_count": len(variants), "unavailable_units": unknown,
                 "translation_unit_count": unknown + sum(row["count"] for row in variants)}
 
     def compilation_detail(self, node, action):

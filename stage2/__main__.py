@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from .pipeline import run
 
 
-def codex_factory(model, effort, cli):
+def codex_factory(model, effort, cli, *, allow_delegation=False, on_metrics=None):
     executable = shutil.which(cli)
     if not executable:
         raise ValueError(f"Codex CLI does not exist: {cli}")
@@ -21,9 +21,13 @@ def codex_factory(model, effort, cli):
                        "--ignore-user-config", "--ignore-rules", "--json", "--sandbox", "read-only",
                        "--model", model, "-c", f"model_reasoning_effort={json.dumps(effort)}",
                        "-c", "model_providers.openai.supports_websockets=false", "-c", 'web_search="disabled"']
-            for feature in ("shell_tool", "apps", "plugins", "code_mode", "code_mode_host", "multi_agent"):
+            delegate = allow_delegation and role in {"write", "review"}
+            command += ["--enable" if delegate else "--disable", "multi_agent"]
+            for feature in ("shell_tool", "apps", "plugins", "code_mode", "code_mode_host"):
                 command += ["--disable", feature]
-            prompt = ("Return one JSON action for the supplied conversation. Use only its text tools.\n"
+            guidance = ("Optional subagents may use the supplied materials; the main role returns one JSON action."
+                        if delegate else "Use only the supplied text tools.")
+            prompt = (f"Return one JSON action for the supplied conversation. {guidance}\n"
                       + json.dumps(messages, ensure_ascii=False))
             with TemporaryDirectory(prefix="stage2-next-codex-") as work:
                 work_arg = "C:/Windows/Temp" if executable.lower().endswith(".exe") and os.name != "nt" else work
@@ -43,6 +47,8 @@ def codex_factory(model, effort, cli):
                         events.append(json.loads(line))
                     except ValueError:
                         continue
+            if on_metrics:
+                on_metrics(role, ident, events)
             if (process.returncode or not any(e.get("type") == "turn.completed" for e in events)
                     or any(e.get("type") == "turn.failed" for e in events)):
                 raise RuntimeError(f"Codex did not complete the {role} task; check CLI login and model access")
@@ -67,12 +73,15 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--first-draft-seconds", type=float, default=720)
     parser.add_argument("--timeout", type=float, default=1800)
-    parser.add_argument("--context-chars", type=int, default=140000)
+    parser.add_argument("--context-chars", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--max-revisions", type=int, default=1)
     parser.add_argument("--model", default="gpt-6.2-sol")
     parser.add_argument("--reasoning-effort", default="high")
     parser.add_argument("--codex-cli", default="codex")
-    parser.add_argument("--resume", action="store_true")
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument("--resume", action="store_true")
+    start.add_argument("--from-frozen", type=Path, metavar="STAGE2_JSON",
+                       help="start again at writing using a previously frozen graph")
     arguments = parser.parse_args(argv)
     try:
         state = run(stage1_result=arguments.stage1, output=arguments.output, background=arguments.background,
@@ -82,14 +91,15 @@ def main(argv=None):
                     timeout=arguments.timeout, max_chars=arguments.context_chars, max_revisions=arguments.max_revisions,
                     model_factory=codex_factory(arguments.model, arguments.reasoning_effort, arguments.codex_cli),
                     model_identity={"backend": arguments.codex_cli, "model": arguments.model,
-                                    "reasoning_effort": arguments.reasoning_effort}, resume=arguments.resume)
+                                    "reasoning_effort": arguments.reasoning_effort}, resume=arguments.resume,
+                    from_frozen=arguments.from_frozen)
     except KeyboardInterrupt:
         parser.exit(130, "stage2 interrupted; reuse the same inputs with --resume\n")
     except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         parser.exit(1, f"stage2: {exc}\n")
     print(json.dumps({"status": state["status"], "functions": len(state["functions"]),
                       "stop_reason": state["run"]["stop_reason"]}))
-    return 2 if state["status"] == "partial" else 0
+    return 0 if state["status"] == "completed" else 2
 
 
 if __name__ == "__main__":

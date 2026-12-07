@@ -5,10 +5,9 @@ import json
 from pathlib import Path
 
 from stage1.inputs import sha256 as file_sha256
-from stage1.result import read_stage1
 from .reader import Reader
 from stage2.inputs import digest
-from stage2.result import function_draft, read_stage2
+from stage2.result import function_draft, load_bound_graph, read_checkpoint, require_finished
 
 from .offline import call_check_entries, unresolved_call_ids
 
@@ -24,10 +23,9 @@ class EvidenceUnavailable(MaterialReadError):
 def load_evidence(stage2_result, *, stage1_result=None, top_level_spec=None, background=()):
     """Load Stage 2 and verify the Stage 1 result against its recorded digest."""
     stage2_path = Path(stage2_result).resolve(strict=True)
-    stage2, stage2_hash = read_stage2(stage2_path)
-    stage1_path = Path(stage1_result) if stage1_result is not None else stage2_path.parent / stage2["stage1_result"]
-    stage1_path = stage1_path.resolve(strict=True)
-    stage1, stage1_hash = read_stage1(stage1_path, expected_sha256=stage2["identity"]["stage1_sha256"])
+    stage2, stage2_hash = read_checkpoint(stage2_path)
+    require_finished(stage2)
+    stage1_path, stage1, stage1_hash = load_bound_graph(stage2, stage2_path, stage1_result)
     return Evidence(
         stage1_path.parent, stage1, stage2, stage1_hash, stage2_hash,
         top_level_spec, background,

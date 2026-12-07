@@ -84,6 +84,19 @@ class WorkGraph:
         for parent, child in self.scope["component_edges"]:
             self.parents[child].add(parent)
 
+    @classmethod
+    def from_records(cls, stage1, paths, records):
+        discovery = {ident: row["discovery"] for ident, row in records.items() if "discovery" in row}
+        return cls(stage1, paths, discovery)
+
+    def fields(self):
+        return {"scope": self.scope, "calls": self.calls, "analysis_gaps": self.coverage_gaps,
+                "accepted_edges": self.accepted_edges}
+
+    def check_frozen(self, run):
+        if run["phase"] != "discovery" and run["graph_sha256"] != digest([self.scope, self.calls]):
+            raise ValueError("frozen work graph differs from the checkpoint")
+
     def order(self, members, callbacks):
         component = set(members)
 
