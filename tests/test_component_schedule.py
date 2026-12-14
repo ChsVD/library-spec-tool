@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from stage2.inputs import digest
+from stage2_component.history import history_context, read_history, save_snapshot
 from stage2_component.schedule import Scheduler, draft_version, run_forward
 
 
@@ -110,6 +111,101 @@ class ComponentScheduleTests(unittest.TestCase):
         self.assertEqual(state["run"]["feedback"][0]["supply_changes"], {})
         self.assertEqual(state["components"]["B"]["status"], "approved")
 
+    def mixed_revision(self):
+        return {"component_id": "B", "status": "revise", "reason": "missing capacity proof and wrong return clause",
+                "issues": [{"kind": "proof_gap", "requirement": "capacity", "call_ids": ["ab"], "reason": "unproved"},
+                           {"kind": "spec_error", "requirement": "return behavior", "call_ids": [], "reason": "wrong clause"}],
+                "feedback": [{"kind": "upstream", "target_component_id": "A", "call_ids": ["ab"], "issue_index": 0},
+                             {"kind": "own_spec", "target_component_id": "B", "call_ids": [], "issue_index": 1}]}
+
+    def test_mixed_review_keeps_local_fix_with_or_without_upstream_answer(self):
+        for useful in (False, True):
+            with self.subTest(useful=useful):
+                state, graph = fixture()
+                resumed = []
+                def model(task, *args, **kwargs):
+                    cid, tag = task["component_id"], task["tag"]
+                    if task["kind"] == "write":
+                        result = self.writer(task, *args, **kwargs)
+                        if useful and (cid, tag) == ("A", "callee_question"):
+                            question = task["feedback"][0]["feedback_id"]
+                            result["value"]["answers"] = {question: "caller contains a capacity check"}
+                        if cid == "B" and tag != "initial":
+                            pending = task["pending_local_revision"]
+                            row = state["components"]["B"]
+                            local_id, = pending["issue_ids"]
+                            self.assertEqual(row["issues"][local_id]["kind"], "spec_error")
+                            self.assertEqual(pending["review_id"], row["reviews"][0]["task_id"])
+                            self.assertEqual(pending["snapshot_id"], row["reviews"][0]["snapshot_id"])
+                            self.assertEqual(len(pending["feedback"]), 1)
+                            resumed.append(tag)
+                            result["value"]["specs"]["b1"]["body"] = "corrected return clause"
+                        return result
+                    if (cid, tag) == ("B", "initial"):
+                        return {"value": {**self.mixed_revision(), "tag": tag}}
+                    report = {"component_id": cid, "tag": tag, "status": "approved"}
+                    if cid == "B":
+                        self.assertIsNotNone(task["pending_local_revision"])
+                        report.update(status="conditional", reason="capacity still requires proof", issue_updates=[
+                            {"issue_id": ident, "status": "resolved" if issue["kind"] == "spec_error" else "open",
+                             "reason": "checked current candidate"} for ident, issue in state["components"]["B"]["issues"].items()])
+                        if not useful:
+                            gap_id, = (ident for ident, issue in state["components"]["B"]["issues"].items()
+                                       if issue["kind"] == "proof_gap")
+                            report.update(status="revise", feedback=[{"kind": "upstream", "target_component_id": "A",
+                                                                     "call_ids": ["ab"], "issue_id": gap_id}])
+                    return {"value": report}
+
+                self.run_model(state, graph, model)
+                row = state["components"]["B"]
+                self.assertEqual(resumed, ["upstream_change" if useful else "own_spec"])
+                self.assertEqual(row["specs"]["b1"]["body"], "corrected return clause")
+                self.assertEqual(row["status"], "conditional")
+                self.assertEqual({issue["kind"]: issue["status"] for issue in row["issues"].values()},
+                                 {"spec_error": "resolved", "proof_gap": "open"})
+                updated = next(task for task in state["run"]["group_tasks"] if task["component_id"] == "B")
+                self.assertNotIn("pending_local_revision", updated)
+
+    def test_partial_spec_revision_preserves_answer_through_current_review(self):
+        state, graph = fixture()
+        answer = "caller establishes capacity before the call"
+        def model(task, *args, **kwargs):
+            cid, tag = task["component_id"], task["tag"]
+            report = {"component_id": cid, "tag": tag, "status": "approved"}
+            if task["kind"] == "write":
+                result = self.writer(task, *args, **kwargs)
+                if (cid, tag) == ("A", "callee_question"):
+                    result["value"]["answers"] = {task["feedback"][0]["feedback_id"]: answer}
+                if (cid, tag) == ("A", "own_spec"):
+                    self.assertEqual(list(task["active_answers"].values()), [answer])
+                    result["value"]["specs"] = {"a": {"body": "corrected an unrelated result clause"}}
+                return result
+            if (cid, tag) == ("B", "initial"):
+                report.update(status="conditional", reason="need caller capacity", issues=[
+                    {"kind": "proof_gap", "requirement": "capacity", "call_ids": ["ab"], "reason": "missing proof"}],
+                    feedback=[{"kind": "upstream", "target_component_id": "A", "call_ids": ["ab"], "issue_index": 0}])
+            if (cid, tag) == ("A", "callee_question"):
+                report.update(status="revise", reason="incorrect result clause", issues=[
+                    {"kind": "spec_error", "requirement": "error propagation", "call_ids": [], "reason": "incorrect clause"}])
+            if (cid, tag) == ("A", "own_spec"):
+                row = state["components"]["A"]
+                self.assertEqual(list(task["active_answers"].values()), [answer])
+                self.assertEqual(history_context(row)["current_snapshot"]["writer"]["answers"], task["active_answers"])
+                issue_id, = row["issues"]
+                report["issue_updates"] = [{"issue_id": issue_id, "status": "resolved", "reason": "corrected clause"}]
+            if (cid, tag) == ("B", "upstream_change"):
+                issue_id, = state["components"]["B"]["issues"]
+                report["issue_updates"] = [{"issue_id": issue_id, "status": "resolved", "reason": "capacity verified"}]
+            return {"value": report}
+
+        self.run_model(state, graph, model)
+        link, = state["run"]["feedback"]
+        row = state["components"]["A"]
+        self.assertEqual(link["answer"], answer)
+        self.assertEqual(link["answer_snapshot_id"], row["current_snapshot_id"])
+        self.assertEqual(row["snapshots"][link["answer_source_snapshot_id"]]["tag"], "callee_question")
+        self.assertEqual(state["components"]["B"]["status"], "approved")
+
     def settled(self):
         state, graph = fixture()
         scheduler = Scheduler(state, graph, 1)
@@ -122,6 +218,201 @@ class ComponentScheduleTests(unittest.TestCase):
         for cid, row in state["components"].items():
             row["review_incoming_versions"] = scheduler.incoming(cid)[1]
         return state, graph, scheduler
+
+    def wait_for_two_parents(self, scheduler, task=None, *, reason="clarify both entry paths"):
+        task = task or scheduler.new("D", "own_spec")
+        task["incoming_versions"] = scheduler.incoming("D")[1]
+        review = {"status": "conditional", "reason": reason, "feedback": [
+            {"kind": "upstream", "target_component_id": cid, "call_ids": [call]}
+            for cid, call in [("B", "bd"), ("C", "cd")]]}
+        scheduler.records["D"].setdefault("reviews", []).append({
+            "review": review, "incoming_versions": deepcopy(task["incoming_versions"])})
+        self.assertTrue(scheduler.questions(task, review))
+        return task
+
+    def review_answer(self, scheduler, authority, answer, *, status="approved"):
+        scheduler.task_input(authority)
+        scheduler.merge(authority, {"value": {"answers": {authority["returns"][0]: answer}}})
+        review_task = scheduler.task_input(authority)
+        scheduler.review(authority, {"value": {"component_id": authority["component_id"],
+                                              "tag": authority["tag"], "status": status}}, review_task)
+
+    def test_answer_amendment_and_withdrawal_persist_through_restart(self):
+        state, graph, scheduler = self.settled()
+        waiting = scheduler.new("D", "initial")
+        waiting["incoming_versions"] = scheduler.incoming("D")[1]
+        self.assertTrue(scheduler.questions(waiting, {"status": "conditional", "questions": [
+            {"target_component_id": "B", "call_ids": ["bd"], "question": question}
+            for question in ("capacity", "ownership")]}))
+        authority = scheduler.active("B")
+        amended, withdrawn = authority["returns"]
+
+        def write(answers):
+            scheduler.task_input(authority)
+            scheduler.merge(authority, {"value": answers})
+            return scheduler.task_input(authority)
+
+        def verdict(submitted, status):
+            scheduler.review(authority, {"value": {"component_id": "B", "tag": authority["tag"],
+                                                   "status": status, "reason": "reviewed proof"}}, submitted)
+
+        first = write({"answers": {amended: "old capacity argument", withdrawn: "old ownership argument"}})
+        verdict(first, "revise")
+        second = write({"answers": {amended: "corrected capacity argument"},
+                        "withdrawn_answers": {withdrawn: "ownership is still unproved"}})
+        verdict(second, "revise")
+
+        state = json.loads(json.dumps(state))
+        scheduler = Scheduler(state, graph, 1)
+        authority = scheduler.active("B")
+        row = state["components"]["B"]
+        third = write({"answers": {}, "no_change_reason": "no additional changes"})
+        self.assertEqual(third["active_answers"], {amended: "corrected capacity argument"})
+        self.assertEqual(history_context(row)["current_snapshot"]["writer"]["answer_sources"], {amended: second["snapshot_id"]})
+        self.assertEqual(read_history(row, {"snapshot_id": first["snapshot_id"]})["writer"]["answers"],
+                         {amended: "old capacity argument", withdrawn: "old ownership argument"})
+        self.assertEqual(read_history(row, {"snapshot_id": second["snapshot_id"]})["writer"]["withdrawn_answers"],
+                         {withdrawn: "ownership is still unproved"})
+        verdict(third, "approved")
+        replies = {link["feedback_id"]: link for link in state["run"]["feedback"]}
+        self.assertEqual(replies[amended]["answer"], "corrected capacity argument")
+        self.assertEqual(replies[amended]["answer_snapshot_id"], third["snapshot_id"])
+        self.assertEqual(replies[amended]["answer_source_snapshot_id"], second["snapshot_id"])
+        self.assertIsNone(replies[withdrawn]["answer"])
+
+    def test_synthetic_conditional_disposition_does_not_deliver_unreviewed_answer(self):
+        state, _, scheduler = self.settled()
+        waiting = self.wait_for_two_parents(scheduler)
+        authority = scheduler.active("B")
+        answer_id, = authority["returns"]
+        scheduler.task_input(authority)
+        scheduler.merge(authority, {"value": {"answers": {answer_id: "writer proposed capacity proof"}}})
+        scheduler.finish(authority, "conditional", "upstream evidence never arrived")
+        scheduler.finish(scheduler.active("C"), "conditional")
+        link = next(item for item in state["run"]["feedback"] if item["feedback_id"] == answer_id)
+        self.assertIsNone(link["answer"])
+        self.assertEqual(waiting["step"], "done")
+
+    def test_stale_or_blocked_review_does_not_deliver_answer(self):
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                state, _, scheduler = self.settled()
+                self.wait_for_two_parents(scheduler)
+                authority = scheduler.active("B")
+                answer_id, = authority["returns"]
+                scheduler.task_input(authority)
+                scheduler.merge(authority, {"value": {"answers": {answer_id: "capacity proof"}}})
+                submitted = scheduler.task_input(authority)
+                if stale:
+                    state["components"]["A"]["published_supplies"]["ab"] = digest("new capacity")
+                scheduler.review(authority, {"value": {"component_id": "B", "tag": authority["tag"],
+                                                      "status": "approved" if stale else "blocked"}}, submitted)
+                link = next(item for item in state["run"]["feedback"] if item["feedback_id"] == answer_id)
+                self.assertEqual(link["status"], "waiting" if stale else "returned")
+                self.assertIsNone(link.get("answer"))
+                self.assertNotIn("answer_snapshot_id", link)
+
+    def test_all_upstream_replies_are_combined_independent_of_return_order(self):
+        for order in [("B", "C"), ("C", "B")]:
+            with self.subTest(order=order):
+                _, _, scheduler = self.settled()
+                scheduler.revoke("C", reason="already lacks published evidence", source="C")
+                waiting = self.wait_for_two_parents(scheduler)
+                for index, cid in enumerate(order):
+                    authority = scheduler.active(cid)
+                    if cid == "B":
+                        self.review_answer(scheduler, authority, "B proves capacity")
+                    else:
+                        scheduler.finish(authority, "blocked")
+                    if index == 0:
+                        self.assertEqual(waiting["step"], "waiting")
+                        self.assertEqual(len(waiting["awaiting"]), 1)
+                self.assertEqual((waiting["step"], waiting["tag"]), ("write", "upstream_change"))
+                replies = {item["target_component_id"]: item for item in waiting["feedback"]}
+                self.assertEqual(replies["B"]["answer"], "B proves capacity")
+                self.assertEqual(replies["C"]["outcome"], "blocked")
+                self.assertEqual(waiting["awaiting"], [])
+                self.assertNotIn("awaiting_batch", waiting)
+
+    def test_current_batch_resumes_after_checkpoint_with_earlier_answer(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                state, graph, scheduler = self.settled()
+                scheduler.revoke("C", reason="already lacks published evidence", source="C")
+                waiting = self.wait_for_two_parents(scheduler)
+                self.review_answer(scheduler, scheduler.active("B"), "B proves capacity", status="conditional")
+                if legacy:
+                    waiting.pop("awaiting_batch")
+                restored = json.loads(json.dumps(state))
+                resumed = Scheduler(restored, graph, 1)
+                self.assertEqual(resumed.active("D")["step"], "waiting")
+                resumed.finish(resumed.active("C"), "blocked")
+                self.assertEqual(resumed.active("D")["step"], "write")
+
+    def test_waiting_local_revision_resumes_from_new_and_legacy_checkpoints(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                state, graph, scheduler = self.settled()
+                waiting = scheduler.new("B", "own_spec")
+                submitted = scheduler.task_input(waiting)
+                scheduler.merge(waiting, self.writer(submitted, graph, state["components"]))
+                submitted = scheduler.task_input(waiting)
+                report = self.mixed_revision()
+                if legacy:
+                    report["feedback"][1].pop("issue_index")
+                scheduler.review(waiting, {"value": report}, submitted)
+                self.assertEqual(waiting["step"], "waiting")
+                pending = waiting["pending_local_revision"]
+                self.assertEqual(len(pending["issue_ids"]), 1)
+                if legacy:
+                    waiting.pop("pending_local_revision")
+                resumed = Scheduler(json.loads(json.dumps(state)), graph, 1)
+                resumed.finish(resumed.active("A"), "approved")
+                local = resumed.active("B")
+                self.assertEqual((local["step"], local["tag"]), ("write", "own_spec"))
+                self.assertEqual(resumed.task_input(local)["pending_local_revision"], pending)
+
+    def test_earlier_batch_answer_does_not_reopen_new_batch_without_evidence(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                state, _, scheduler = self.settled()
+                waiting = self.wait_for_two_parents(scheduler)
+                self.review_answer(scheduler, scheduler.active("B"), "first answer")
+                scheduler.finish(scheduler.active("C"), "conditional")
+                self.assertEqual(waiting["step"], "write")
+                self.wait_for_two_parents(scheduler, waiting, reason="ask a different question")
+                scheduler.finish(scheduler.active("B"), "conditional")
+                if legacy:
+                    waiting.pop("awaiting_batch")
+                scheduler.finish(scheduler.active("C"), "conditional")
+                self.assertEqual(waiting["step"], "done")
+                self.assertEqual(state["components"]["D"]["status"], "conditional")
+                self.assertEqual(len(waiting["feedback"]), 4)
+
+    def test_changed_incoming_version_resumes_after_last_reply_is_blocked(self):
+        state, _, scheduler = self.settled()
+        waiting = self.wait_for_two_parents(scheduler)
+        state["components"]["B"]["published_supplies"]["bd"] = digest("changed capacity")
+        scheduler.finish(scheduler.active("B"), "blocked")
+        self.assertEqual(waiting["step"], "waiting")
+        scheduler.finish(scheduler.active("C"), "blocked")
+        self.assertEqual((waiting["step"], waiting["tag"]), ("write", "upstream_change"))
+
+    def test_lower_question_does_not_preempt_authority_waiting_for_its_parent(self):
+        _, _, scheduler = self.settled()
+        middle = scheduler.new("B", "own_spec")
+        middle["incoming_versions"] = scheduler.incoming("B")[1]
+        self.assertTrue(scheduler.questions(middle, {"status": "conditional", "reason": "clarify A", "feedback": [
+            {"kind": "upstream", "target_component_id": "A", "call_ids": ["ab"]}]}))
+        lower = self.wait_for_two_parents(scheduler)
+        self.assertEqual(middle["step"], "waiting")
+        scheduler.finish(scheduler.active("C"), "approved")
+        self.assertEqual(lower["step"], "waiting")
+        self.review_answer(scheduler, scheduler.active("A"), "A proves capacity")
+        self.assertEqual(middle["step"], "write")
+        self.assertEqual(lower["step"], "waiting")
+        self.review_answer(scheduler, middle, "B propagates capacity")
+        self.assertEqual(lower["step"], "write")
 
     def test_only_actual_changed_cross_group_supply_notifies(self):
         state, graph, scheduler = self.settled()
@@ -139,6 +430,84 @@ class ComponentScheduleTests(unittest.TestCase):
         scheduler.finish(task, "approved")
         self.assertIsNone(scheduler.active("B"))
 
+    def test_blocked_authority_revokes_transitive_publications_and_repair_can_republish(self):
+        state, graph, scheduler = self.settled()
+        rows = state["components"]
+        for row in rows.values():
+            row.update(final_status="approved", final_reason="verified", current_reverse_id="old")
+        versions = {cid: dict(row["published_supplies"]) for cid, row in rows.items()}
+        history = {cid: deepcopy(row["supply_versions"]) for cid, row in rows.items()}
+
+        blocked = scheduler.new("A", "callee_question")
+        scheduler.finish(blocked, "blocked", "a valid input refutes the old supply")
+        self.assertEqual(blocked["supply_changes"]["ab"], {"before": versions["A"]["ab"], "after": None})
+        self.assertIsNone(scheduler.active("A"))
+        self.assertEqual({task["component_id"] for task in scheduler.tasks if task["step"] == "write"}, {"B", "C", "D"})
+        for cid, row in rows.items():
+            self.assertEqual(row["published_supplies"], {})
+            self.assertEqual(row["supply_versions"], history[cid])
+            self.assertNotIn("final_status", row)
+            self.assertNotIn("current_reverse_id", row)
+        self.assertEqual(rows["B"]["status"], "conditional")
+        self.assertEqual(rows["D"]["status"], "conditional")
+        missing = scheduler.task_input(scheduler.active("B"))
+        self.assertEqual(missing["incoming_supplies"], {"ab": None})
+        self.assertIn("ab", graph.calls)
+        self.assertEqual(rows["B"]["publication_revocations"][0]["supply_changes"]["bd"],
+                         {"before": versions["B"]["bd"], "after": None})
+        self.assertEqual(scheduler.revoke("B", reason="already withdrawn", source="A"), {})
+        self.assertEqual(len(rows["B"]["publication_revocations"]), 1)
+
+        restored = json.loads(json.dumps(state))
+        scheduler = Scheduler(restored, graph, 1)
+        repaired = scheduler.new("A", "own_spec")
+        scheduler.finish(repaired, "approved")
+        self.assertEqual(repaired["supply_changes"]["ab"], {"before": None, "after": versions["A"]["ab"]})
+        for cid in ("B", "C", "D"):
+            task = scheduler.active(cid)
+            scheduler.task_input(task)
+            scheduler.finish(task, "approved")
+        self.assertEqual(scheduler.incoming("D")[1], {"bd": versions["B"]["bd"], "cd": versions["C"]["cd"]})
+        self.assertEqual(restored["components"]["D"]["status"], "approved")
+
+    def test_current_spec_error_revokes_even_when_revision_budget_pauses(self):
+        state, graph, scheduler = self.settled()
+        task = scheduler.new("A", "own_spec")
+        task["attempts"]["own_spec"] = 1
+        submitted = scheduler.task_input(task)
+        scheduler.merge(task, self.writer(submitted, graph, state["components"]))
+        submitted = scheduler.task_input(task)
+        scheduler.review(task, {"value": {"status": "revise", "reason": "unsupported published capacity",
+            "issues": [{"kind": "spec_error", "requirement": "capacity", "call_ids": ["ab"],
+                        "reason": "published capacity is not supported"}]}}, submitted)
+        self.assertEqual(task["step"], "paused")
+        self.assertEqual(scheduler.incoming("B")[1], {"ab": None})
+        self.assertEqual(scheduler.incoming("D")[1], {"bd": None, "cd": None})
+
+    def test_runtime_pause_preserves_previously_approved_publication(self):
+        state, _, scheduler = self.settled()
+        before = deepcopy(state["components"]["A"]["published_supplies"])
+        task = scheduler.new("A", "callee_question")
+        scheduler.pause(task, "runtime budget exhausted", "timeout")
+        self.assertEqual(state["components"]["A"]["published_supplies"], before)
+        self.assertNotIn("publication_revocations", state["components"]["A"])
+        self.assertIsNone(scheduler.active("B"))
+
+    def test_publication_grounded_with_missing_input_is_revoked_when_input_returns(self):
+        state, _, scheduler = self.settled()
+        scheduler.finish(scheduler.new("A", "callee_question"), "blocked")
+        callee = scheduler.active("B")
+        self.assertEqual(scheduler.task_input(callee)["incoming_versions"], {"ab": None})
+        scheduler.finish(callee, "approved")
+        middle = state["components"]["B"]
+        self.assertEqual(middle["published_incoming_versions"], {"ab": None})
+        self.assertIsNotNone(scheduler.incoming("D")[1]["bd"])
+
+        scheduler.finish(scheduler.new("A", "own_spec"), "approved")
+        self.assertEqual(middle["status"], "conditional")
+        self.assertIsNone(scheduler.incoming("D")[1]["bd"])
+        self.assertEqual(middle["publication_revocations"][-1]["incoming_versions"], {"ab": None})
+
     def test_stale_review_cannot_publish(self):
         state, graph, scheduler = self.settled()
         task = scheduler.new("B", "upstream_change")
@@ -147,10 +516,32 @@ class ComponentScheduleTests(unittest.TestCase):
         task["staged"] = {"draft_version": draft_version(state["components"]["B"]), "material_references": []}
         submitted = scheduler.task_input(task)
         state["components"]["A"]["published_supplies"]["ab"] = digest("new terms")
-        scheduler.review(task, {"value": {"status": "approved"}}, submitted)
+        scheduler.review(task, {"value": {"status": "approved", "issues": [
+            {"kind": "proof_gap", "requirement": "caller fact", "call_ids": ["ab"], "reason": "old fact"}]}}, submitted)
         self.assertEqual(task["step"], "write")
         self.assertEqual(task["tag"], "upstream_change")
         self.assertTrue(state["components"]["B"]["reviews"][-1]["stale"])
+        self.assertNotIn("issues", state["components"]["B"])
+        self.assertEqual(state["components"]["B"]["reviews"][-1]["snapshot_id"], submitted["snapshot_id"])
+
+    def test_history_pages_index_and_returns_detached_snapshot(self):
+        row = {"specs": {"a": {"body": "old"}}, "supplies": [], "common_needs": [{"need": "bound"}]}
+        old = save_snapshot(row, task_id="write-one", tag="initial", input_versions={"incoming_versions": None})
+        row["specs"]["a"]["body"] = "new"
+        row["common_needs"][0]["need"] = "new bound"
+        new = save_snapshot(row, task_id="write-two", tag="own_spec", input_versions={"incoming_versions": {}})
+        page = read_history(row, {"limit": 1})
+        self.assertEqual(page["items"][0]["snapshot_id"], new)
+        older = read_history(row, {"limit": 1, "offset": page["next_offset"]})
+        self.assertEqual(older["items"][0]["snapshot_id"], old)
+        self.assertIsNone(older["next_offset"])
+        snapshot = read_history(row, {"snapshot_id": old})
+        self.assertEqual(snapshot["specs"]["a"]["body"], "old")
+        snapshot["common_needs"][0]["need"] = "changed copy"
+        self.assertEqual(read_history(row, {"snapshot_id": old})["common_needs"], [{"need": "bound"}])
+        self.assertTrue(history_context(row)["latest_diff"]["common_needs_changed"])
+        with self.assertRaisesRegex(ValueError, "limit"):
+            read_history(row, {"limit": 21})
 
     def test_intra_group_and_ordinary_conditional_do_not_dispatch(self):
         state, graph, scheduler = self.settled()
@@ -180,6 +571,115 @@ class ComponentScheduleTests(unittest.TestCase):
             return {"value": {"component_id": task["component_id"], "tag": task["tag"], "status": "approved"}}
         self.run_model(state, graph, repaired, max_revisions=1)
         self.assertEqual(state["run"]["phase"], "reflecting")
+
+    def test_persistent_issue_prevents_approval_without_explicit_closure(self):
+        state, graph = fixture()
+        issue = {"kind": "spec_error", "requirement": "valid result", "call_ids": [], "reason": "missing error case"}
+        def model(task, *args, **kwargs):
+            if task["kind"] == "write":
+                result = self.writer(task, *args, **kwargs)
+                if task["component_id"] == "A" and task["tag"] == "own_spec":
+                    key, = state["components"]["A"]["issues"]
+                    result["value"].update(specs={"a": {"body": "a revised"}},
+                                           change_reason="state the error return", issue_answers={key: "draft revised"})
+                return result
+            report = {"component_id": task["component_id"], "tag": task["tag"], "status": "approved"}
+            if task["component_id"] == "A" and task["tag"] == "initial":
+                report.update(status="revise", issues=[issue])
+            return {"value": report}
+        self.run_model(state, graph, model)
+        row = state["components"]["A"]
+        key, = row["issues"]
+        old, new = row["snapshots"]
+        self.assertEqual(row["status"], "conditional")
+        self.assertEqual(row["issues"][key]["status"], "open")
+        self.assertEqual([review["snapshot_id"] for review in row["reviews"]], [old, new])
+        self.assertEqual(read_history(row, {"snapshot_id": old})["specs"], {"a": {"body": "a"}})
+        self.assertEqual(history_context(row)["current_snapshot"]["writer"]["issue_answers"], {key: "draft revised"})
+        self.assertEqual(history_context(row)["latest_diff"]["spec_ids"], ["a"])
+
+    def test_reusing_issue_id_deduplicates_unchanged_upstream_evidence(self):
+        state, graph = fixture()
+        issue = {"kind": "proof_gap", "requirement": "valid result", "call_ids": ["ab"], "reason": "missing capacity"}
+        seen = []
+        def model(task, *args, **kwargs):
+            cid, tag = task["component_id"], task["tag"]
+            seen.append((cid, tag, task["kind"]))
+            if task["kind"] == "write":
+                result = self.writer(task, *args, **kwargs)
+                if tag == "callee_question":
+                    result["value"]["answers"] = {task["feedback"][0]["feedback_id"]: "source proof"}
+                return result
+            report = {"component_id": cid, "tag": tag, "status": "approved"}
+            if cid == "B":
+                item = {"kind": "upstream", "target_component_id": "A", "call_ids": ["ab"]}
+                report.update(status="conditional", reason=f"capacity wording {tag}", feedback=[item])
+                if tag == "initial":
+                    item["issue_index"] = 0
+                    report["issues"] = [issue]
+                else:
+                    issue_id, = state["components"][cid]["issues"]
+                    item["issue_id"] = issue_id
+                    report["issue_updates"] = [{"issue_id": issue_id, "status": "open", "reason": "still the same gap"}]
+            return {"value": report}
+        self.run_model(state, graph, model)
+        self.assertEqual(seen.count(("A", "callee_question", "write")), 1)
+        self.assertEqual(len(state["run"]["feedback"]), 1)
+        self.assertEqual(state["components"]["B"]["status"], "conditional")
+
+    def test_identical_revision_evidence_settles_with_open_issue(self):
+        state, graph = fixture()
+        seen = []
+        def model(task, *args, **kwargs):
+            cid, tag = task["component_id"], task["tag"]
+            seen.append((cid, tag, task["kind"]))
+            if task["kind"] == "write":
+                result = self.writer(task, *args, **kwargs)
+                result["value"]["change_reason"] = f"worded differently {tag}"
+                return result
+            report = {"component_id": cid, "tag": tag, "status": "approved"}
+            if cid == "A":
+                report.update(status="revise", reason="missing failure guarantee")
+                if tag == "initial":
+                    report["issues"] = [{"kind": "spec_error", "requirement": "result", "call_ids": [], "reason": "failure"}]
+                else:
+                    issue_id, = state["components"][cid]["issues"]
+                    report["issue_updates"] = [{"issue_id": issue_id, "status": "open", "reason": "still missing"}]
+            return {"value": report}
+        self.run_model(state, graph, model, max_revisions=float("inf"))
+        self.assertEqual(seen.count(("A", "own_spec", "write")), 1)
+        self.assertEqual(state["components"]["A"]["status"], "conditional")
+        self.assertNotIn("published_supplies", state["components"]["A"])
+        self.assertEqual(state["run"]["phase"], "reflecting")
+
+    def test_unchanged_mixed_review_does_not_repeat_own_spec(self):
+        state, graph = fixture()
+        seen = []
+        def model(task, *args, **kwargs):
+            cid, tag = task["component_id"], task["tag"]
+            if task["kind"] == "write":
+                seen.append((cid, tag))
+                return self.writer(task, *args, **kwargs)
+            if cid != "B":
+                return {"value": {"component_id": cid, "tag": tag, "status": "approved"}}
+            report = {**self.mixed_revision(), "tag": tag}
+            if tag != "initial":
+                issue_ids = {issue["kind"]: ident for ident, issue in state["components"]["B"]["issues"].items()}
+                report.pop("issues")
+                report["issue_updates"] = [{"issue_id": ident, "status": "open", "reason": "still unresolved"}
+                                           for ident in issue_ids.values()]
+                for item, kind in zip(report["feedback"], ("proof_gap", "spec_error")):
+                    item.pop("issue_index")
+                    item["issue_id"] = issue_ids[kind]
+            return {"value": report}
+
+        self.run_model(state, graph, model, max_revisions=float("inf"))
+        self.assertEqual(seen.count(("B", "own_spec")), 1)
+        self.assertEqual(seen.count(("A", "callee_question")), 1)
+        row = state["components"]["B"]
+        self.assertEqual(row["status"], "conditional")
+        self.assertEqual({issue["status"] for issue in row["issues"].values()}, {"open"})
+        self.assertEqual(row["reviews"][-1]["reported_status"], "revise")
 
     def test_distinct_feedback_chains_do_not_share_revision_allowance(self):
         state, graph, scheduler = self.settled()
@@ -263,9 +763,13 @@ class ComponentScheduleTests(unittest.TestCase):
                         report["supplies"] = [{"call_id": key, **fixtures.TERMS} for key in packet["required_call_ids"]]
                 elif cid == "ab" and task["tag"] == "initial":
                     report.update(status="revise", reason="correct failure case", feedback=[
-                        {"kind": "own_spec", "target_component_id": cid, "call_ids": []}])
+                        {"kind": "own_spec", "target_component_id": cid, "call_ids": [], "issue_index": 0}],
+                        issues=[{"requirement": "failure behavior", "call_ids": [], "kind": "spec_error", "reason": "missing case"}])
                 else:
                     report["status"] = "approved"
+                    if cid == "ab":
+                        issue_id, = packet["history"]["open_issues"]
+                        report["issue_updates"] = [{"issue_id": issue_id, "status": "resolved", "reason": "checked failure path"}]
                 return json.dumps({"tool": "finish", "report": report})
             return model
         store = SimpleNamespace(collect=lambda *args, **kwargs: fixtures.BUILTIN)

@@ -12,6 +12,7 @@ class WorkGraph:
         self.nodes = baseline["nodes"]
         self.calls, self.outgoing, self.incoming = {}, defaultdict(dict), defaultdict(dict)
         sites = {}
+        sites_by_position = defaultdict(list)
         self.accepted_edges, self.material_warnings = {}, []
         edges = dict(baseline["edges"])
         for caller, result in discovery.items():
@@ -22,7 +23,7 @@ class WorkGraph:
                 loc = row.get("location") or {}
                 sites[caller, site_id] = row
                 if loc:
-                    sites[caller, loc["path"], loc.get("line"), loc.get("column")] = row
+                    sites_by_position[caller, loc["path"], loc.get("line"), loc.get("column")].append(row)
             for proposal in result.get("proposals", []):
                 ident = digest([caller, proposal["callee"], proposal["site_id"]])[:24]
                 self.accepted_edges[ident] = proposal
@@ -58,12 +59,15 @@ class WorkGraph:
             for record in baseline[key]:
                 caller, loc = record["caller"], record["location"]
                 path = materials.alias(self.nodes[caller]["library"], loc["path"])
-                site = (sites.get((caller, loc.get("site_id")))
-                        or sites.get((caller, path, loc.get("line"), loc.get("column"))) or {})
-                if site.get("status") == "no_call":
+                site_id = loc.get("site_id")
+                matches = sites_by_position[caller, path, loc.get("line"), loc.get("column")]
+                site = sites.get((caller, site_id), {}) if site_id else (matches[0] if len(matches) == 1 else {})
+                if site.get("status") == "no_call" and len(self.nodes[caller].get("translation_units", ())) <= 1:
                     continue
-                if (site.get("status") == "complete" and record.get("kind") != "compiler_builtin"
-                        and (kind != "external" or not site.get("keep_external_call"))):
+                if site.get("status") == "complete" and (
+                        (kind == "unresolved" and digest(record) in site.get("resolved_baseline_gaps", ()))
+                        or (kind == "external" and record.get("kind") != "compiler_builtin"
+                            and not site.get("keep_external_call"))):
                     continue
                 add(caller, None, kind, loc, {**record, "site_id": loc.get("site_id")})
                 if kind == "unresolved" and caller in reached:

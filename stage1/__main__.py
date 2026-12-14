@@ -16,11 +16,12 @@ def main(argv=None):
     parser.add_argument("--reuse-libraries", help="JSON array declaring proven reuse libraries")
     parser.add_argument("--output", required=True, help="new run directory")
     parser.add_argument("--deps-root", default=BASE, help="directory with pinned .deps and .venv-graph")
+    parser.add_argument("--clang", help="Clang executable path or name (default: find clang on PATH)")
     args = parser.parse_args(argv)
     try:
         result = analyze(target=args.target, compile_commands=args.compile_commands,
                          configuration=args.configuration, entries=args.entry, reuse_libraries=args.reuse_libraries,
-                         output=args.output, deps_root=args.deps_root)
+                         output=args.output, deps_root=args.deps_root, clang=args.clang)
     except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"stage1: {exc}\n")
     print(json.dumps({"status": result["status"], "functions": len(result["scope"]["function_ids"])}))

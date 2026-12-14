@@ -60,6 +60,55 @@ class PipelineTests(unittest.TestCase):
                                               for path in sorted(self.source.glob("*.c"))]},
         }))
 
+    def test_bad_discovery_coverage_can_be_corrected_in_serial_and_parallel(self):
+        self.define("entry", ["int entry(void) { return 1; }"])
+        self.snapshot()
+        invalid = (["complete"], [], "complete", "", None, False, 1, {},
+                   {"status": []}, {"status": "complete"},
+                   {"status": "complete", "evidence": ["body"], "reason": []})
+        for workers in (1, 2):
+            for index, value in enumerate(invalid):
+                with self.subTest(workers=workers, value=value):
+                    counts = []
+                    def factory(role, ident):
+                        normal = self.factory(role, ident)
+                        def model(messages, *, timeout):
+                            if role == "edge":
+                                counts.append(1)
+                                if len(counts) == 1:
+                                    return finish({"function_coverage": value})
+                                response = json.loads(messages[-1]["content"])
+                                self.assertIn("error", response)
+                            return normal(messages, timeout=timeout)
+                        return model
+                    state = run(stage1_result=self.stage1, output=self.root / f"correct-{workers}-{index}",
+                                model_factory=factory, workers=workers)
+                    self.assertEqual(len(counts), 2)
+                    self.assertEqual(state["run"]["phase"], "done")
+
+    def test_repeated_bad_discovery_coverage_pauses_and_resumes(self):
+        self.define("entry", ["int entry(void) { return 1; }"])
+        self.snapshot()
+        for workers in (1, 2):
+            with self.subTest(workers=workers):
+                output = self.root / f"bad-{workers}"
+                calls = []
+                def factory(role, ident):
+                    def model(messages, *, timeout):
+                        self.assertEqual(role, "edge")
+                        calls.append(1)
+                        return finish({"function_coverage": ["complete"]})
+                    return model
+                state = run(stage1_result=self.stage1, output=output, model_factory=factory, workers=workers)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(state["run"]["phase"], "paused")
+                saved = json.loads((output / "stage2.json").read_text())
+                self.assertEqual(saved["run"]["phase"], "paused")
+                restored = run(stage1_result=self.stage1, output=output, model_factory=self.factory,
+                               workers=workers, resume=True)
+                self.assertEqual(restored["run"]["phase"], "done")
+
+
     def factory(self, role, ident):
         def model(messages, *, timeout):
             packet = json.loads(messages[1]["content"])

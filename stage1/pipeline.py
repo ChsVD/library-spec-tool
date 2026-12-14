@@ -1,10 +1,11 @@
 """Module-free stage-one entry point."""
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 
-from .backend import BASE, CODEGRAPH_VERSION, FM_COMMIT, checked, environment
+from .backend import BASE, CODEGRAPH_VERSION, FM_COMMIT, checked, environment, resolve_clang
 from .graph import build_graph, compute_scope
 from .inputs import compilation_units, owner, prepare_snapshot, read_inputs, sha256
 from .result import write_stage1
@@ -29,7 +30,7 @@ def write_value_index(path, project, units):
 
 
 def analyze(*, target, compile_commands, output, configuration, entries=(), reuse_libraries=None,
-            deps_root=BASE):
+            deps_root=BASE, clang=None):
     """Return the JSON-compatible stage-one result and write it to a new run directory."""
     if not isinstance(configuration, str) or not configuration.strip():
         raise ValueError("configuration must describe the platform and architecture")
@@ -40,10 +41,11 @@ def analyze(*, target, compile_commands, output, configuration, entries=(), reus
     if any(output.is_relative_to(root) for root in roots.values()):
         raise ValueError("output must be outside all input roots")
     units = compilation_units(databases, roots)
-    fm, python, codegraph = environment(Path(deps_root).resolve())
-    clang_version = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0]
-    target_triple = subprocess.check_output(["clang", "-dumpmachine"], text=True).strip()
-    macros = subprocess.check_output(["clang", "-dM", "-E", "-x", "c", "-"], input="", text=True)
+    clang = resolve_clang(clang)
+    fm, python, codegraph = environment(Path(deps_root).resolve(), clang=clang)
+    clang_version = subprocess.check_output([clang, "--version"], text=True).splitlines()[0]
+    target_triple = subprocess.check_output([clang, "-dumpmachine"], text=True).strip()
+    macros = subprocess.check_output([clang, "-dM", "-E", "-x", "c", "-"], input="", text=True)
     std_version = next((line.split()[-1] for line in macros.splitlines()
                         if line.startswith("#define __STDC_VERSION__ ")), None)
     default_mode = {"199901L": "gnu99", "201112L": "gnu11", "201710L": "gnu17",
@@ -56,10 +58,8 @@ def analyze(*, target, compile_commands, output, configuration, entries=(), reus
         copies = prepare_snapshot(project, roots, units)
         snapshot = [{"path": path.relative_to(project).as_posix(), "sha256": sha256(path)}
                     for path in sorted(project.rglob("*")) if path.is_file()]
-        env = dict(os.environ, CODEGRAPH_TELEMETRY="0", CLANG_COMMAND="clang", CLANG_TIMEOUT_SECONDS="120")
+        env = dict(os.environ, CODEGRAPH_TELEMETRY="0", CLANG_COMMAND=shlex.quote(clang), CLANG_TIMEOUT_SECONDS="120")
         env.pop("CLANG_COMPILE_COMMANDS", None)
-        env.pop("CPATH", None)
-        env.pop("C_INCLUDE_PATH", None)
         checked([codegraph, "init", "-y", project], project, output / "codegraph.log", env, timeout=1200)
         raw_path = output / "raw-graph.json"
         request = output / "backend-request.json"
@@ -108,6 +108,7 @@ def analyze(*, target, compile_commands, output, configuration, entries=(), reus
             },
             "provenance": {
                 "fm_agent_commit": FM_COMMIT, "codegraph_version": CODEGRAPH_VERSION, "clang_version": clang_version,
+                "clang_path": clang,
                 "clang_default_c_mode": default_mode, "clang_default_target": target_triple,
                 "databases": [{"path": str(path), "sha256": sha256(path)} for path in databases],
                 "snapshot_files": snapshot,

@@ -1,5 +1,6 @@
 """Supplement call sites from the stage-one index and source evidence."""
-from collections import defaultdict
+from collections import Counter, defaultdict
+from copy import deepcopy
 from hashlib import sha256 as bytes_sha256
 import json
 import os
@@ -19,21 +20,27 @@ from .preprocessing import empty_statements
 
 PROMPT = """Check open call sites of the current function under the recorded configuration.
 Use get_compilation_context with path to inspect a translation unit, or cursor to list more units.
-Use known calls as given. For a missing binding identify an existing function ID and cite the actual
+known_calls preserves call details. Its kind (internal/reuse/external) describes the library boundary,
+not binding certainty. A detail.source_kind of candidate or indirect_candidate is still unconfirmed.
+definition_candidates maps target IDs to declarations; inclusion does not prove a binding or exhaust
+the possible targets. Use confirmed calls as given. For a missing binding identify an existing function ID and cite the actual
 declaration or value flow. A matching name or signature alone is insufficient. A branch with an
 unknown callback stays open even when another target is known. Without evidence that a source macro
 is active or empty, keep the site open. verified_no_call lists statements that preprocessing
 proved leave only a semicolon under the recorded configuration. Do not propose targets for those sites.
 Only use no_call when the site has that machine proof. Only read source that could change the result.
 Return finish with report {source_candidates:[{site_id,callee,binding_kind,condition,reason,evidence,
-binding_evidence}],site_results:[{site_id,status,reason,evidence}],function_coverage:{status,reason,
+binding_evidence,context_id}],site_results:[{site_id,status,reason,evidence,context_id}],function_coverage:{status,reason,
 evidence}}. Use binding_kind direct or indirect_bound, site status complete, partial, unresolved
 or no_call,
 and coverage status complete or unverified. If a site was not listed, give location {path,line,column}
 instead of site_id. Evidence is {path,start,end} previously delivered, "body" for the delivered
 function body, or "L<number>" for a delivered caller line. Cite the call, the target declaration,
 and separate evidence connecting them. References in binding_evidence do not need to be repeated in evidence.
-Leave a missing target or unavailable configuration open.
+For a site with multiple compilation contexts, cite the context_id in each candidate and each
+site result. Complete a context only with evidence that accounts for all targets there. A result for
+one context cannot complete a different context. Omit context_id for an unambiguous source-only
+site. Leave a missing target or unavailable configuration open.
 Complete function coverage means all call sites were enumerated; it does not imply binding all
 targets. Include empty arrays when there are no source candidates or site results."""
 
@@ -132,18 +139,23 @@ def stage1_index(materials):
             if head["schema_version"] != 1 or not project.is_absolute():
                 raise ValueError("unsupported value-flow index")
             units = [json.loads(line) for line in stream]
-        # Let Stage 1 resolve concrete function alternatives in an indexed expression.
-        # Keep the original indirect site, which may also have runtime alternatives.
-        indirect = defaultdict(lambda: defaultdict(list))
+        # Carry the context through Stage 1's declaration resolver. A site ID
+        # intentionally identifies the same source call across translation units.
+        counts = Counter(unit["source"] for unit in units)
         for unit in units:
+            source = unit["source"]
+            alias = "project/" + Path(source).relative_to(project).as_posix()
+            command = materials.compile_records.get(alias)
+            context = {"translation_unit": alias, "compile_command_sha256": digest(command) if command else None,
+                       "ambiguous": counts[source] > 1 or alias in materials.ambiguous}
             confirmed_refs = []
             for call in unit["calls"]:
+                call["location"]["compilation_context"] = context
                 if not call["callee"]:
                     for target, condition in indexed_alternatives(call.get("value")):
-                        declaration = unit["declarations"].get(target)
-                        if declaration and call.get("site_id"):
-                            indirect[call["site_id"]][declaration.get("symbol")].append(condition)
-                            confirmed_refs.append({**call, "callee": target})
+                        if target in unit["declarations"]:
+                            loc = {**call["location"], "indirect_condition": condition}
+                            confirmed_refs.append({**call, "callee": target, "location": loc})
             unit["calls"].extend(confirmed_refs)
         copies = {library: project / root for library, root in materials.sources.items()}
         failed = {str(copies[row["library"]] / row["path"])
@@ -151,13 +163,13 @@ def stage1_index(materials):
                   if row["status"] != "parsed"}
         raw = {"units": units, "functions": [], "edges": [], "indirect_sites": []}
         graph = build_graph(raw, project, copies, failed)
-        calls = defaultdict(list)
+        calls, gaps = defaultdict(list), defaultdict(list)
         for edge in graph["edges"].values():
             calls[edge["caller"]].append(edge)
-        gaps = defaultdict(list)
         for row in graph["analysis_gaps"]:
             gaps[row["caller"]].append(row)
-        return calls, gaps, {key: dict(value) for key, value in indirect.items()}, None
+        indexed_units = {ident: set(materials.compilation_units(node)) for ident, node in graph["nodes"].items()}
+        return calls, gaps, indexed_units, None
     except (OSError, ValueError, KeyError, TypeError):
         return {}, {}, {}, "unavailable_translation_unit_index"
 
@@ -172,34 +184,60 @@ class Discovery:
         self.coverage = False
         if not hasattr(materials, "_discovery_index"):
             materials._discovery_index = stage1_index(materials)
-        index, indexed_gaps, indirect, self.warning = materials._discovery_index
+        index, indexed_gaps, indexed_units, self.warning = materials._discovery_index
+        self.units = materials.compilation_units(nodes[self.caller])
+        self.missing_units = set(self.units) - indexed_units.get(self.caller, set())
+        self.baseline_gaps = defaultdict(list)
+        if not hasattr(materials, "_baseline_discovery_gaps"):
+            materials._baseline_discovery_gaps = defaultdict(list)
+            for gap in materials.stage1["graph"].get("analysis_gaps", ()):
+                materials._baseline_discovery_gaps[gap["caller"]].append(gap)
         for call in self.outgoing.values():
             loc = location(call["location"].get("path"), call["location"])
             site = call["detail"].get("site_id") if call.get("detail") else None
             row = self.site(loc, site or call["location"].get("site_id"))
             if call["kind"] == "unresolved" or call.get("detail", {}).get("source_kind") in ("candidate", "indirect_candidate"):
-                row["open"] = True
+                row["stage1_pending"] = True
             else:
-                row["known"] = True
+                row["known_target"] = True
             if call["kind"] == "external":
                 row["keep_external_call"] = True
+        indexed_reasons = defaultdict(set)
         for gap in indexed_gaps.get(self.caller, ()):
             original = gap["location"]
             loc = location(materials.alias(nodes[self.caller]["library"], original["path"]), original)
-            row = self.site(loc, original.get("site_id"))
-            row.update(open=True, reason=gap["reason"])
-        for row in self.sites.values():
-            known = row.pop("known", False)
-            pending = row.pop("open", False)
-            if known:
-                row.update(status="partial" if pending else "complete",
-                           reason="当前资料仍有未决目标。" if pending else "阶段一已确认该调用位置。")
+            key = original.get("site_id") or self.site_key(loc)
+            row = self.indexed_site(loc, key)
+            indexed_reasons[key].add(gap["reason"])
+            context = self.context(row, original["compilation_context"])
+            context.update(status="unresolved", reason=gap["reason"])
         for edge in index.get(self.caller, ()):
             if edge["callee"] not in nodes:
                 continue
             for call in edge["callsites"]:
                 if call["kind"] == "direct":
-                    self.add_indexed_call(edge["callee"], call, indirect)
+                    self.add_indexed_call(edge["callee"], call)
+        for gap in materials._baseline_discovery_gaps[self.caller]:
+            original = gap["location"]
+            loc = location(materials.alias(nodes[self.caller]["library"], original["path"]), original)
+            key = original.get("site_id") or self.site_key(loc)
+            self.baseline_gaps[key].append(digest(gap))
+            row = self.site(loc, key)
+            row["stage1_pending"] = True
+            if self.missing_units or gap.get("reason") not in indexed_reasons[key]:
+                row["unattributed_gap"] = True
+        for row in self.sites.values():
+            contexts = row.get("contexts", {})
+            pending = row.pop("stage1_pending", False)
+            known = row.pop("known_target", False)
+            if pending and not any(ctx["status"] != "complete" for ctx in contexts.values()):
+                # A Stage 1 gap with no matching unresolved indexed observation
+                # is never closed by an indexed target in a different context.
+                row["unattributed_gap"] = True
+            self.update_site(row, known)
+        for binding in self.proposals.values():
+            conditions = sorted({condition for values in binding["context_conditions"].values() for condition in values})
+            binding["condition"] = " || ".join(conditions)
         if not hasattr(materials, "_discovery_syntax"):
             materials._discovery_syntax = {}
         path = self.source["path"]
@@ -238,36 +276,61 @@ class Discovery:
         return self.sites.setdefault(key or self.site_key(loc), {
             "location": loc, "status": "unresolved", "reason": "当前资料不足以确认目标。", "evidence": []})
 
-    def add_indexed_call(self, callee, call, indirect):
+    def indexed_site(self, loc, key):
+        source_key = self.site_key(loc)
+        if not key:
+            return self.site(loc, source_key)
+        if key not in self.sites and source_key.startswith("source-") and source_key in self.sites:
+            # Stage-one records without an identity can match a unique position.
+            self.sites[key] = self.sites.pop(source_key)
+        return self.site(loc, key)
+
+    @staticmethod
+    def context(row, description):
+        key = "context-" + digest(description)[:24]
+        return row.setdefault("contexts", {}).setdefault(
+            key, {**description, "status": "complete", "targets": []})
+
+    @staticmethod
+    def update_site(row, known=False):
+        contexts = row.get("contexts", {})
+        known = known or any(ctx["targets"] for ctx in contexts.values())
+        pending = row.get("unattributed_gap") or any(
+            ctx["ambiguous"] or ctx["status"] != "complete" for ctx in contexts.values())
+        if known:
+            row.update(status="partial" if pending else "complete",
+                       reason="部分编译上下文仍有未决目标。" if pending else "已确认该调用位置的目标。")
+
+    def add_indexed_call(self, callee, call):
         path = self.materials.alias(self.nodes[self.caller]["library"], call["path"])
         loc = location(path, call)
         if not covers(self.body, loc) or type(loc.get("column")) is not int or loc["column"] < 1:
             return
         key = call.get("site_id") or self.site_key(loc)
-        source_key = self.site_key(loc)
-        source_row = self.sites.get(source_key)
-        if key not in self.sites and source_row is not None and source_key.startswith("source-"):
-            # Stage-one records without an identity can be matched at a unique position.
-            if source_row["status"] == "complete" and self.known(callee, loc):
-                return
-            self.sites[key] = self.sites.pop(source_key)
-        row = self.site(loc, key)
+        row = self.indexed_site(loc, key)
+        context = self.context(row, call["compilation_context"])
+        if callee not in context["targets"]:
+            context["targets"] = sorted([*context["targets"], callee])
+        condition = call.get("indirect_condition")
+        if condition:
+            context.update(status="partial", reason="索引确认了部分可能的目标。")
         refs = [at(loc), at(self.node_location(callee))]
         for ref in refs:
             self.materials.read(**ref, exact=True)
-        alternatives = indirect.get(key, {}).get(self.nodes[callee].get("symbol"), ())
-        runtime = bool(alternatives)
-        kind = "indirect_bound" if runtime else "direct"
-        condition = " || ".join(dict.fromkeys(alternatives)) if runtime else "到达该调用"
+        row["evidence"] = list({(ref["path"], ref["start"], ref["end"]): ref
+                                for ref in [*row["evidence"], *refs]}.values())
         if not self.known(callee, loc):
-            self.proposals[key, callee] = self.binding(
-                key, callee, loc, kind, condition,
-                "阶段一索引标识该声明。", refs)
-        if runtime or row["status"] != "complete":
-            row.update(status="partial" if runtime else "complete", evidence=refs,
-                       reason="索引已确认部分目标，其他值来源尚未证实。" if runtime else "索引确认该声明绑定。")
-            if runtime:
-                row["indexed_indirect"] = True
+            kind = "indirect_bound" if condition else "direct"
+            binding = self.proposals.setdefault((key, callee), self.binding(
+                key, callee, loc, kind, condition or "到达该调用", "阶段一索引标识该声明。", refs))
+            context_id = "context-" + digest(call["compilation_context"])[:24]
+            conditions = binding.setdefault("context_conditions", {}).setdefault(context_id, [])
+            value = condition or "到达该调用"
+            if value not in conditions:
+                conditions.append(value)
+                conditions.sort()
+            if condition:
+                binding["binding_kind"] = "indirect_bound"
 
     def known(self, callee, loc):
         return any(row["callee"] == callee and position(row["location"]) == position(loc)
@@ -282,15 +345,27 @@ class Discovery:
         snippets, candidates = [], {}
         pending = {key: row for key, row in self.sites.items() if row["status"] not in CLOSED}
         names = {row.get("expression") for row in pending.values()}
+        positions = {position(row["location"]) for row in pending.values()}
+        target_ids = set()
+        for call in self.outgoing.values():
+            if position(call["location"]) in positions:
+                if call.get("callee"):
+                    target_ids.add(call["callee"])
+                target_ids.update(call.get("detail", {}).get("candidate_ids", []))
+        target_ids.update(row["callee"] for row in self.proposals.values()
+                          if position(row) in positions)
         for ident, node in self.nodes.items():
-            if node["name"] not in names or node["status"] not in ("definition", "reference_declaration"):
+            if ((ident not in target_ids and node["name"] not in names)
+                    or node["status"] not in ("definition", "reference_declaration")):
                 continue
             loc = self.node_location(ident)
             if loc["path"] not in self.materials.paths:
                 continue
             ref = self.materials.read(**at(loc), exact=True)
             snippets.append(ref)
-            candidates[ident] = {"name": node["name"], "source": location(loc["path"], loc)}
+            candidates[ident] = {"name": node["name"], "symbol": node.get("symbol", node["name"]),
+                                 "type": node.get("type"), "linkage": node.get("linkage"),
+                                 "status": node["status"], "source": location(loc["path"], loc)}
         return pending, candidates, snippets
 
     def check_evidence(self, refs, delivered):
@@ -366,11 +441,32 @@ class Discovery:
             raise ValueError("candidate requires a condition and reason")
         return callee, kind, condition, reason, refs, connection
 
+    def report_context(self, item, row):
+        contexts = row.get("contexts", {})
+        context_id = item.get("context_id")
+        if context_id is not None:
+            if not isinstance(context_id, str) or context_id not in contexts:
+                raise ValueError("context_id must identify a listed context for this call site")
+            return context_id
+        if len(contexts) == 1 and len(self.units) <= 1:
+            return next(iter(contexts))
+        return None
+
     def validate(self, report, delivered):
         if not isinstance(report, dict):
             raise ValueError("discovery report must be an object")
-        sites = {key: row.copy() for key, row in self.sites.items()}
+        if "function_coverage" in report:
+            coverage = report["function_coverage"]
+            if not isinstance(coverage, dict):
+                raise ValueError("function_coverage must be an object")
+            if coverage.get("status") not in ("complete", "unverified"):
+                raise ValueError("function_coverage.status must be complete or unverified")
+            if "reason" in coverage and (not isinstance(coverage["reason"], str) or not coverage["reason"].strip()):
+                raise ValueError("function_coverage.reason must be a nonempty string when provided")
+            self.check_evidence(coverage.get("evidence"), delivered)
+        sites = deepcopy(self.sites)
         proposals = self.proposals.copy()
+        submitted = defaultdict(set)
         for field in ("source_candidates", "site_results"):
             if not isinstance(report.get(field, []), list):
                 raise ValueError(f"{field} must be a list")
@@ -379,12 +475,15 @@ class Discovery:
             row = sites[key]
             if row["status"] == "no_call":
                 raise ValueError("preprocessing proved that this site has no call")
+            context_id = self.report_context(item, row)
             callee, kind, condition, reason, refs, connect = self.candidate(item, row, delivered)
+            submitted[key, context_id].add(callee)
             if (key, callee) not in proposals and not self.known(callee, row["location"]):
                 proposals[key, callee] = {**self.binding(key, callee, row["location"], kind, condition, reason, refs),
                                          "binding_evidence": connect}
-                if row["status"] == "unresolved":
-                    row.update(status="partial", evidence=refs, reason="已确认部分目标。")
+            if row["status"] == "unresolved":
+                row.update(status="partial", evidence=refs, reason="已确认部分目标。")
+        reported = defaultdict(dict)
         for item in report.get("site_results", ()):
             key = self.report_site(item, sites, delivered)
             row = sites[key]
@@ -398,16 +497,47 @@ class Discovery:
                     or not isinstance(reason, str) or not reason.strip()
                     or not any(covers(ref, row["location"]) for ref in refs)):
                 raise ValueError("invalid site status, reason or call evidence")
-            if status == "complete" and not any(proposal_site == key for proposal_site, _ in proposals):
-                raise ValueError("site completion requires a confirmed target")
-            if status == "complete" and row.get("indexed_indirect"):
+            context_id = self.report_context(item, row)
+            if context_id in reported[key]:
+                raise ValueError("report each site context at most once")
+            reported[key][context_id] = (status, reason, refs)
+            context = row.get("contexts", {}).get(context_id)
+            targets = submitted[key, context_id]
+            if status == "complete":
+                if not targets and not any(proposal_site == key for proposal_site, _ in proposals):
+                    raise ValueError("site completion requires a confirmed target")
+                if context is not None and targets and not context["ambiguous"]:
+                    context.update(status="complete", reason=reason, targets=sorted(set(context["targets"]) | targets))
+            elif context is not None:
+                context.update(status=status, reason=reason)
+        for key, results in reported.items():
+            row = sites[key]
+            contexts = row.get("contexts", {})
+            multi_context = len(self.units) > 1 or len(contexts) > 1
+            completion = any(status == "complete" and (context_id is not None if multi_context
+                             else submitted[key, context_id]) for context_id, (status, _, _) in results.items())
+            # Without contextual metadata, a source proof can still settle a
+            # genuine single-unit gap. A legacy gap with unknown scope stays open.
+            if completion and not multi_context and (self.units or contexts or not self.baseline_gaps[key]):
+                row.pop("unattributed_gap", None)
+            pending = row.get("unattributed_gap") or any(
+                ctx["ambiguous"] or ctx["status"] != "complete" for ctx in contexts.values())
+            statuses = {status for status, _, _ in results.values()}
+            if completion and not pending:
+                status = "complete"
+                row["resolved_baseline_gaps"] = self.baseline_gaps[key]
+            elif row["status"] == "partial" or statuses.intersection({"partial", "complete"}):
                 status = "partial"
-                reason = f"{reason} 索引中其余值来源仍未确认。"
-            row.update(status=status, evidence=refs, reason=reason)
+            else:
+                status = "unresolved"
+            reasons = [reason for _, reason, _ in results.values()]
+            if "complete" in statuses and status != "complete":
+                reasons.append("部分编译上下文仍有未决目标。")
+            refs = {(ref["path"], ref["start"], ref["end"]): ref for _, _, refs in results.values() for ref in refs}
+            row.update(status=status, evidence=list(refs.values()), reason=" ".join(reasons))
         complete = self.coverage
-        if row := report.get("function_coverage"):
-            if row.get("status") not in ("complete", "unverified"):
-                raise ValueError("invalid function coverage")
+        if "function_coverage" in report:
+            row = report["function_coverage"]
             refs = self.check_evidence(row.get("evidence"), delivered)
             complete = row["status"] == "complete"
             if complete:
@@ -442,7 +572,8 @@ def discover(task, nodes, materials, factory, guide, timeout, max_chars=None, *,
     node = nodes[ident]
     packet = {"task": {"kind": "discover", "function_id": ident, "task_id": task.get("task_id")},
               "function": materials.function(node), "source": session.body,
-              "known_calls": [{key: row[key] for key in ("callee", "kind", "location")} for row in task["outgoing"].values()],
+              "known_calls": [{**{key: row[key] for key in ("callee", "kind", "location")},
+                               "detail": row.get("detail", {})} for row in task["outgoing"].values()],
               "open_sites": pending, "definition_candidates": candidates, "source_hints": snippets,
               "verified_no_call": {key: row for key, row in session.sites.items() if row["status"] == "no_call"},
               "configuration": materials.stage1.get("configuration"),

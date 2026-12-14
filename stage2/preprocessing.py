@@ -6,13 +6,12 @@ from pathlib import Path
 import re
 import subprocess
 
+from stage1.backend import resolve_clang
 from .inputs import digest
 
 
-CLANG = "/usr/bin/clang"
-ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 MACRO_OPTION = re.compile(r"[A-Za-z_]\w*(?:=[^\r\n]*)?")
-DRIVER_FLAG = re.compile(r"-(?:std=[A-Za-z0-9+]+|m32|m64|pthread|fPIC|fpic|O[0123sgz]|Wall|Wextra)")
+DRIVER_FLAG = re.compile(r"-(?:std=[A-Za-z0-9+]+|m32|m64|pthread|fPIC|fpic|O[0123sgz]|g|Wall|Wextra)")
 LINE_MARKER = re.compile(r'#\s+(\d+)\s+"([^"]+)"(?: [1-4])*')
 DEFINE = re.compile(r"#define\s+([A-Za-z_]\w*)(\([^)]*\))?(?:[ \t]+(.*))?")
 UNDEF = re.compile(r"#undef\s+([A-Za-z_]\w*)")
@@ -117,14 +116,17 @@ def empty_statements(materials, node, alias, syntax_calls, eligible_lines):
         return {}
     source = materials.paths[alias]
     provenance = materials.stage1["provenance"]
+    # Legacy snapshots have no path; only those may search the current PATH.
+    # Compiler selection failures are configuration errors, not missing proofs.
+    clang = resolve_clang(provenance.get("clang_path"))
     try:
         cwd, flags = replay_arguments((materials.root / "project").resolve(), source, command)
-        prefix = [CLANG, "--no-default-config"]
-        version = subprocess.check_output([*prefix, "--version"], env=ENV, text=True, timeout=3).splitlines()[0]
-        target = subprocess.check_output([*prefix, "-dumpmachine"], env=ENV, text=True, timeout=3).strip()
+        prefix = [clang, "--no-default-config"]
+        version = subprocess.check_output([*prefix, "--version"], text=True, timeout=3).splitlines()[0]
+        target = subprocess.check_output([*prefix, "-dumpmachine"], text=True, timeout=3).strip()
         if version != provenance.get("clang_version") or target != provenance.get("clang_default_target"):
             return {}
-        output = subprocess.check_output([*prefix, *flags, "-E", "-dD", str(source)], cwd=cwd, env=ENV,
+        output = subprocess.check_output([*prefix, *flags, "-E", "-dD", str(source)], cwd=cwd,
                                          stderr=subprocess.DEVNULL, text=True, timeout=10)
         proofs = find_empty_expansions(output, alias, candidates, materials)
     except (OSError, StopIteration, ValueError, IndexError, subprocess.SubprocessError):

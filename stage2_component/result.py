@@ -1,4 +1,5 @@
 """Component reverse matching and read-only function views for stage three."""
+from graphlib import TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
 
@@ -6,9 +7,15 @@ from stage2.exchange import request
 from stage2.inputs import digest
 from stage2.reverse import PROMPT, validate
 
+from .history import (draft_version, lower_spec_versions, matches_snapshot, open_issues, publication_inputs,
+                      publication_is_refuted, supplies)
 
-def draft_version(row):
-    return digest({"specs": row.get("specs", {}), "supplies": row.get("supplies", [])})
+
+TRACKED_ISSUES_PROMPT = """
+本次配对同时列出已归因于直接下层供需的未解决问题。逐项检查所列调用；只有已验证的公开规约确实兑现原需求时才能解决。
+无论总状态如何，报告增加 issue_updates:[{issue_id,status,reason}]，涵盖每个交付的问题。
+status 为 resolved 或 open，reason 指明已验证的保证或缺失事实。全部配对覆盖且全部问题解决才可交 approved。
+"""
 
 
 def member_components(state):
@@ -37,6 +44,17 @@ def validate_checkpoint(state):
             raise ValueError("component draft must contain all member specs")
         if "draft_version" in row and row["draft_version"] != draft_version(row):
             raise ValueError("component draft differs from its version")
+        snapshots = row.get("snapshots", {})
+        if not isinstance(snapshots, dict) or (snapshots and not matches_snapshot(row, row.get("current_snapshot_id"))):
+            raise ValueError("component draft differs from its current snapshot")
+        for snapshot_id, snapshot in snapshots.items():
+            if (not isinstance(snapshot, dict) or digest(snapshot) != snapshot_id
+                    or (snapshot.get("parent_snapshot_id") is not None
+                        and snapshot["parent_snapshot_id"] not in snapshots)):
+                raise ValueError("invalid component snapshot")
+        for entry in row.get("reviews", []):
+            if entry.get("snapshot_id") is not None and entry["snapshot_id"] not in snapshots:
+                raise ValueError("review references an unknown snapshot")
         review = row.get("review")
         if review is not None and (not isinstance(review, dict) or review.get("component_id") != cid):
             raise ValueError("review addresses a different component")
@@ -49,22 +67,25 @@ def _sites(graph):
 
 def current_review(row, published, incoming=None):
     review = row.get("review")
+    if review and review.get("status") == "approved" and open_issues(row):
+        return None
     for entry in reversed(row.get("reviews", [])):
         if (not entry.get("stale") and entry.get("review") == review and entry.get("draft_version") == draft_version(row)
+                and (row.get("current_snapshot_id") is None or matches_snapshot(row, entry.get("snapshot_id")))
                 and (incoming is None or entry.get("incoming_versions", {}) == incoming)
                 and all(published.get(key) == version for key, version in entry.get("incoming_versions", {}).items())):
             return entry
     return None
 
 
-def lower_only(review):
-    if any(review.get(key) for key in ("assumptions", "issues", "feedback", "questions")):
+def lower_only(review, *, tracked=False):
+    if any(review.get(key) for key in ("assumptions", "feedback", "questions")) or (review.get("issues") and not tracked):
         return False
     return (review.get("reason", "").startswith("仅待下层兑现：")
             or review.get("condition_scope") == "callees" or bool(review.get("dependencies")))
 
 
-def packet_for(cid, state, graph, materials):
+def packet_for(cid, state, graph, materials, *, include_call_ids=False):
     """Exclude intra-component calls before selecting verified lower specs."""
     owners, sites = member_components(state), _sites(graph)
     pairs, missing = {}, []
@@ -88,19 +109,65 @@ def packet_for(cid, state, graph, materials):
                 missing.append(call_id)
                 continue
             key = digest({"callee": target, "supply": terms, "verified_spec": verified})
-            pairs.setdefault(key, {"supply": terms, "verified_spec": verified})
+            pair = pairs.setdefault(key, {"supply": terms, "verified_spec": verified})
+            if include_call_ids:
+                pair.setdefault("call_ids", []).append(call_id)
     return {"pairs": list(pairs.values())}, sorted(set(missing))
+
+
+def validate_issue_matching(report, delivered, issues):
+    if not isinstance(report, dict):
+        raise ValueError("reverse report must be an object")
+    verdict = validate({key: value for key, value in report.items() if key != "issue_updates"}, delivered)
+    updates = report.get("issue_updates")
+    if not isinstance(updates, list):
+        raise ValueError("reverse report requires issue_updates")
+    addressed = set()
+    for update in updates:
+        if (not isinstance(update, dict) or update.keys() != {"issue_id", "status", "reason"}
+                or not isinstance(update["issue_id"], str) or update["issue_id"] not in issues
+                or update["issue_id"] in addressed or update["status"] not in ("resolved", "open")
+                or not isinstance(update["reason"], str) or not update["reason"].strip()):
+            raise ValueError("reverse issue_updates require distinct issue IDs, status and nonempty reason")
+        addressed.add(update["issue_id"])
+    if addressed != issues.keys() or (verdict["status"] == "approved" and any(u["status"] == "open" for u in updates)):
+        raise ValueError("reverse report must address every issue and approved cannot retain open issues")
+    return report
+
+
+def effective_publications(rows):
+    """Reject refuted or ungrounded publications even in older checkpoints."""
+    sources = {}
+    for cid, row in rows.items():
+        if publication_is_refuted(row):
+            continue
+        if "published_supplies" in row or "snapshots" in row:
+            versions = row.get("published_supplies", {})
+        else:
+            versions = {key: digest(terms) for key, terms in supplies(row).items()}
+        if versions:
+            sources[cid] = versions
+    owners = {key: cid for cid, versions in sources.items() for key in versions}
+    inputs = {cid: publication_inputs(rows[cid]) for cid in sources}
+    order = TopologicalSorter({cid: {owners[key] for key in versions if key in owners}
+                               for cid, versions in inputs.items()})
+    published = {}
+    for cid in order.static_order():
+        if all(published.get(key) == version for key, version in inputs[cid].items()):
+            published.update(sources[cid])
+    return published
 
 
 def reflect(state, graph, materials, model_factory, *, timeout, on_checkpoint=None):
     """Ground component guarantees bottom up, caching semantic inputs for resume."""
     rows, owners, sites = state["components"], member_components(state), _sites(graph)
-    published = {call_id: digest({key: supply[key] for key in ("condition", "available", "needed")})
-                 for row in rows.values() for supply in row.get("supplies", []) for call_id in call_ids(supply)}
+    published = effective_publications(rows)
     pending = []
+    tracked_approvals = {}
     for cid, row in rows.items():
         review = row.get("review") or {}
-        incoming = {key: published[key] for key, site in sites.items() if key in published
+        incoming = {key: published.get(key) for key, site in sites.items()
+                    if (key in published or ("snapshots" in row and site["caller"] in owners))
                     and owners.get(site.get("callee")) == cid and owners.get(site["caller"]) != cid}
         entry = current_review(row, published, incoming)
         row["final_status"] = row.get("status", "pending")
@@ -119,39 +186,65 @@ def reflect(state, graph, materials, model_factory, *, timeout, on_checkpoint=No
                     raise ValueError("component supply belongs to another caller")
                 if owners.get(site.get("callee")) != cid:
                     external.append(call_id)
-        conditional = (row.get("status") == "conditional" or review["status"] == "conditional"
+        issues = open_issues(row)
+        conditional = (row.get("status") == "conditional" or review["status"] == "conditional" or issues
                        or any(review.get(key) for key in ("assumptions", "issues", "dependencies")))
-        can_discharge = not conditional or lower_only(review)
+        can_discharge = lower_only(review, tracked=bool(issues)) and all(
+            issue.get("kind") == "proof_gap" and issue.get("call_ids") and set(issue["call_ids"]) <= set(external)
+            for issue in issues.values())
         if conditional:
             row["final_status"] = "conditional"
-        # A current forward approval already establishes the group. Reverse
-        # matching can discharge explicitly attributed lower-only conditions;
-        # it cannot reopen approvals or remove unrelated assumptions.
+        snapshot = row.get("snapshots", {}).get(entry.get("snapshot_id"), {})
+        baseline = snapshot.get("input_versions", {}).get("lower_spec_versions")
+        if not conditional and baseline is not None:
+            current = lower_spec_versions(cid, rows, owners, sites)
+            dependencies = {owners[sites[key]["callee"]] for key in external if key in current}
+            changed = any(current.get(key) != baseline.get(key) for key in external)
+            if dependencies:
+                tracked_approvals[cid] = (dependencies, changed, entry)
         if external and conditional and can_discharge:
             row.update(final_status="conditional", final_reason=row["final_reason"] or "等待跨组供需匹配。")
-            pending.append((cid, can_discharge, entry))
+            pending.append((cid, issues, entry))
+    # Propagate invalidation through approved callers before asking the model to
+    # match any group. A lower body may be unchanged but awaiting verification.
+    while tracked_approvals:
+        reconsider = [(cid, entry) for cid, (dependencies, changed, entry) in tracked_approvals.items()
+                      if changed or any(rows[lower]["final_status"] != "approved" for lower in dependencies)]
+        if not reconsider:
+            break
+        for cid, entry in reconsider:
+            rows[cid].update(final_status="conditional", final_reason="直接下层规约或验证状态已变化，等待重新匹配。")
+            pending.append((cid, {}, entry))
+            del tracked_approvals[cid]
     # Cached approvals are independently grounded again. Missing lower evidence
     # and failed matches cannot unlock an ancestor.
     while pending:
         progressed, remaining = False, []
-        for cid, can_discharge, entry in pending:
+        for cid, issues, entry in pending:
             row = rows[cid]
-            packet, missing = packet_for(cid, state, graph, materials)
+            packet, missing = packet_for(cid, state, graph, materials, include_call_ids=bool(issues))
             if missing:
                 row["final_reason"] = (row.get("review", {}).get("reason", "")
                                        + " 尚无已验证的直接下层规约：" + "、".join(missing))
-                remaining.append((cid, can_discharge, entry))
+                remaining.append((cid, issues, entry))
                 continue
+            prompt, check = PROMPT, validate
+            if issues:
+                packet["issues"] = {key: {field: issue[field] for field in ("requirement", "call_ids", "reason")}
+                                    for key, issue in issues.items()}
+                prompt += TRACKED_ISSUES_PROMPT
+                def check(report, delivered):
+                    return validate_issue_matching(report, delivered, issues)
             fingerprint = digest({"packet": packet, "draft_version": draft_version(row), "review": entry})
             history = row.setdefault("reverse_reviews", {})
             cached = history.get(fingerprint)
             if cached is None:
-                value, telemetry = request(model_factory("reverse", cid), PROMPT, packet, materials, validate,
+                value, telemetry = request(model_factory("reverse", cid), prompt, packet, materials, check,
                                            timeout=timeout, allowed_paths=set(), allow_material_tools=False)
                 cached = {"review": value, "inputs_sha256": fingerprint, "telemetry": telemetry}
                 history[fingerprint] = cached
             row["current_reverse_id"] = fingerprint
-            if cached["review"]["status"] == "approved" and can_discharge:
+            if cached["review"]["status"] == "approved":
                 row.update(final_status="approved", final_reason="跨组下层的已验证规约满足全部供需。")
             elif cached["review"]["status"] != "approved":
                 row["final_reason"] = cached["review"]["reason"]

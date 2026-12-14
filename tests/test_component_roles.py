@@ -144,5 +144,101 @@ class ComponentRoleTests(unittest.TestCase):
         self.assertEqual(value['feedback'][0]['tag'], 'upstream_change')
 
 
+    def test_revision_can_confirm_no_change_but_not_close_issues(self):
+        record = self.draft()
+        record['issues'] = {'issue-1': {'status': 'open', 'reason': 'input coverage'}}
+        task = {'component_id': 'ab', 'tag': 'upstream_change'}
+        report = {**task, 'no_change_reason': 'Existing cases cover both current entries.',
+                  'issue_answers': {'issue-1': 'The caller already establishes this relation.'},
+                  'contract_proposals': [{'reason': 'Alternative scope only', 'proposed_change': 'n > 0',
+                                          'affected_requirement': 'all n >= 0'}]}
+        value = write_report(report, task, record, ['a', 'b'], {'ab', 'ab2', 'ba', 'bc'}, [])
+        self.assertEqual(value['specs'], record['specs'])
+        self.assertEqual(record['issues']['issue-1']['status'], 'open')
+        self.assertIn('contract_proposals', value)
+        with self.assertRaises(ValueError):
+            write_report({**report, 'issue_updates': []}, task, record, ['a', 'b'], {'ab', 'ab2', 'ba', 'bc'}, [])
+        with self.assertRaises(ValueError):
+            write_report({**report, 'specs': {'a': BODY}}, task, record, ['a', 'b'], {'ab', 'ab2', 'ba', 'bc'}, [])
+
+    def test_review_must_account_for_every_open_issue(self):
+        record = {'issues': {'old': {'status': 'open', 'call_ids': ['bc']}}}
+        task = {'component_id': 'ab', 'tag': 'own_spec'}
+        report = {**task, 'status': 'approved'}
+        with self.assertRaises(ValueError):
+            review_report(report, task, self.graph, ['a', 'b'], record)
+        report['issue_updates'] = [{'issue_id': 'old', 'status': 'open', 'reason': 'Still missing.'}]
+        with self.assertRaises(ValueError):
+            review_report(report, task, self.graph, ['a', 'b'], record)
+        report['issue_updates'] = [{'issue_id': 'old', 'status': 'resolved', 'reason': 'Current supply establishes it at bc.'}]
+        value = review_report(report, task, self.graph, ['a', 'b'], record)
+        self.assertEqual(value['issue_updates'][0]['status'], 'resolved')
+        self.assertEqual(record['issues']['old']['status'], 'open')
+
+    def test_new_issue_and_feedback_are_bound_to_actual_call(self):
+        task = {'component_id': 'c', 'tag': 'initial'}
+        issue = {'requirement': 'Preserve storage needed after bc', 'call_ids': ['bc'],
+                 'kind': 'proof_gap', 'reason': 'Lifetime not supplied.'}
+        report = {**task, 'status': 'conditional', 'reason': 'Lifetime not supplied.', 'issues': [issue],
+                  'feedback': [{'kind': 'upstream', 'target_component_id': 'ab', 'call_ids': ['bc'], 'issue_index': 0}]}
+        value = review_report(report, task, self.graph, ['c'])
+        self.assertEqual(value['feedback'][0]['issue_index'], 0)
+        with self.assertRaises(ValueError):
+            review_report({**report, 'issues': [{**issue, 'call_ids': ['ab']}]}, task, self.graph, ['c'])
+        report['feedback'][0]['issue_index'] = 2
+        with self.assertRaises(ValueError):
+            review_report(report, task, self.graph, ['c'])
+
+    def test_history_reaches_reviewer_even_when_material_packet_is_reused(self):
+        written = self.run_role({'component_id': 'ab', 'kind': 'write'},
+                                lambda *a, **k: self.finish(self.draft()))
+        self.records['ab'] = {**written['value'], 'material_packet': written['material_packet'],
+                              'material_references': written['material_references'],
+                              'issues': {'issue-1': {'status': 'open', 'reason': 'Check retained entry.'}}}
+        def reviewer(messages, *, timeout):
+            packet = json.loads(messages[1]['content'])
+            self.assertIn('issue-1', packet['history']['open_issues'])
+            if len(messages) == 2:
+                return json.dumps({'tool': 'get_history', 'offset': 0, 'limit': 1})
+            self.assertNotIn('error', json.loads(messages[-1]['content']))
+            return self.finish({'component_id': 'ab', 'tag': 'own_spec', 'status': 'approved',
+                'issue_updates': [{'issue_id': 'issue-1', 'status': 'resolved',
+                                   'reason': 'Checked all current entries and the preserved condition.'}]})
+        self.run_role({'component_id': 'ab', 'kind': 'review', 'tag': 'own_spec'}, reviewer)
+
+    def test_new_protocol_cannot_omit_findings_or_call_a_gap_blocked(self):
+        self.records['ab'] = self.draft()
+        task = {'component_id': 'ab', 'kind': 'review', 'tag': 'initial', 'history_protocol': 1}
+        report = {'component_id': 'ab', 'tag': 'initial', 'status': 'conditional', 'reason': 'Missing a fact.'}
+        with self.assertRaises(ExchangeFailure):
+            self.run_role(task, lambda *a, **k: self.finish(report))
+        report['issues'] = [{'requirement': 'Result used after bc', 'call_ids': ['bc'],
+                             'kind': 'proof_gap', 'reason': 'Missing a fact.'}]
+        result = self.run_role(task, lambda *a, **k: self.finish(report))
+        self.assertEqual(result['value']['status'], 'conditional')
+        report['status'] = 'blocked'
+        with self.assertRaises(ExchangeFailure):
+            self.run_role(task, lambda *a, **k: self.finish(report))
+
+
+    def test_answer_withdrawal_validates_active_ids_and_preserves_issue(self):
+        record = self.draft()
+        task = {'component_id': 'ab', 'tag': 'own_spec', 'active_answers': {'fb-1': 'prior proof'},
+                'feedback': [{'feedback_id': 'fb-1'}]}
+        report = {'component_id': 'ab', 'tag': 'own_spec',
+                  'withdrawn_answers': {'fb-1': 'New source invalidates the prior proof.'}}
+        result = write_report(report, task, record, ['a', 'b'], {'ab', 'ab2', 'ba', 'bc'}, [])
+        self.assertEqual(result['withdrawn_answers'], report['withdrawn_answers'])
+        self.assertEqual(result['specs'], record['specs'])
+        for bad in ({'unknown': 'reason'}, {'fb-1': ''}, ['fb-1']):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                write_report({**report, 'withdrawn_answers': bad}, task, record,
+                             ['a', 'b'], {'ab', 'ab2', 'ba', 'bc'}, [])
+        with self.assertRaises(ValueError):
+            write_report({**report, 'answers': {'fb-1': 'replacement'}}, task, record,
+                         ['a', 'b'], {'ab', 'ab2', 'ba', 'bc'}, [])
+
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -9,7 +9,9 @@ from unittest.mock import patch
 
 from stage2.inputs import digest
 from stage2.result import function_draft, read_checkpoint, read_stage2, require_finished
-from stage2_component.result import draft_version, packet_for, project_functions, reflect, validate_checkpoint
+from stage2_component.history import history_context, lower_spec_versions, save_snapshot
+from stage2_component.result import (draft_version, effective_publications, packet_for, project_functions, reflect,
+                                     validate_checkpoint)
 from stage3.offline import import_needs
 
 
@@ -57,6 +59,17 @@ class Model:
             report = {"status": "conditional", "reason": "missing storage guarantee"} if self.weak else {"status": "approved"}
             return json.dumps({"tool": "finish", "report": report})
         return run
+
+
+def bind_snapshot(state, cid):
+    row = state["components"][cid]
+    owner = {member: group for group, component in state["components"].items() for member in component["members"]}
+    row["published_supplies"] = {key: digest({field: supply[field] for field in ("condition", "available", "needed")})
+                                 for supply in row["supplies"] for key in supply["call_ids"]}
+    snapshot_id = save_snapshot(row, task_id=cid, tag="initial", input_versions={
+        "incoming_versions": row["reviews"][0]["incoming_versions"],
+        "lower_spec_versions": lower_spec_versions(cid, state["components"], owner, state["calls"])})
+    row["reviews"][0]["snapshot_id"] = snapshot_id
 
 
 class ComponentResultTests(unittest.TestCase):
@@ -108,6 +121,62 @@ class ComponentResultTests(unittest.TestCase):
         self.assertEqual(row["final_status"], "blocked")
         self.assertEqual(row["final_reason"], row["review"]["reason"])
 
+    def test_reflect_discards_old_refuted_publications_and_their_transitive_dependents(self):
+        state, graph = fixture()
+        rows = state["components"]
+        for cid in rows:
+            bind_snapshot(state, cid)
+        rows["upper"].update(status="blocked")
+        rows["upper"]["review"].update(status="blocked", reason="counterexample refutes AB supply")
+        self.assertTrue(rows["upper"]["published_supplies"])
+        self.assertTrue(rows["cycle"]["published_supplies"])
+        self.assertEqual(self.run_reverse(state, graph).calls, [])
+        self.assertEqual(rows["upper"]["final_status"], "blocked")
+        self.assertEqual(rows["cycle"]["final_status"], "conditional")
+        self.assertEqual(rows["leaf"]["final_status"], "conditional")
+
+        # A new review can prove the leaf spec independently of the withdrawn facts.
+        leaf = rows["leaf"]
+        incoming = {"CD": None}
+        snapshot_id = save_snapshot(leaf, task_id="leaf-recheck", tag="upstream_change",
+                                    input_versions={"incoming_versions": incoming, "lower_spec_versions": {}})
+        approval = {"component_id": "leaf", "status": "approved", "tag": "upstream_change", "reason": "all inputs covered"}
+        leaf["review"] = approval
+        leaf["reviews"].append({"task_id": "leaf-recheck", "review": approval, "snapshot_id": snapshot_id,
+                                "draft_version": leaf["draft_version"], "incoming_versions": incoming})
+        self.assertEqual(self.run_reverse(state, graph).calls, [])
+        self.assertEqual(rows["leaf"]["final_status"], "approved")
+        self.assertEqual(rows["cycle"]["final_status"], "conditional")
+
+    def test_reflect_runtime_pause_preserves_earlier_incoming_evidence(self):
+        state, graph = fixture()
+        for cid in state["components"]:
+            bind_snapshot(state, cid)
+        state["components"]["upper"]["status"] = "incomplete"
+        self.assertEqual([cid for cid, _ in self.run_reverse(state, graph).calls], ["cycle"])
+        self.assertEqual(state["components"]["cycle"]["final_status"], "approved")
+        self.assertEqual(state["components"]["leaf"]["final_status"], "approved")
+
+    def test_reflect_rejects_publication_grounded_with_missing_input_when_input_returns(self):
+        state, graph = fixture()
+        rows = state["components"]
+        for cid in rows:
+            bind_snapshot(state, cid)
+        rows["cycle"]["published_incoming_versions"] = {"AB": None}
+        self.assertTrue(rows["upper"]["published_supplies"])
+        self.assertEqual(self.run_reverse(state, graph).calls, [])
+        self.assertEqual(rows["leaf"]["final_status"], "conditional")
+
+    def test_publication_bound_to_missing_input_uses_effective_upstream_version(self):
+        rows = {
+            "upper": {"status": "blocked", "published_supplies": {"AB": "old-upper"}},
+            "middle": {"status": "approved", "published_supplies": {"BC": "old-middle"},
+                       "published_incoming_versions": {"AB": "old-upper"}},
+            "lower": {"status": "approved", "published_supplies": {"CD": "current-lower"},
+                      "published_incoming_versions": {"BC": None}},
+        }
+        self.assertEqual(effective_publications(rows), {"CD": "current-lower"})
+
     def test_current_forward_approval_is_not_reopened_by_reverse(self):
         state, graph = fixture()
         row = state["components"]["cycle"]
@@ -128,6 +197,61 @@ class ComponentResultTests(unittest.TestCase):
         leaf["draft_version"] = draft_version(leaf)
         leaf["reviews"][0]["draft_version"] = leaf["draft_version"]
         self.assertIn("cycle", [cid for cid, _ in self.run_reverse(resumed, graph).calls])
+
+    def test_tracked_approval_is_revalidated_against_changed_lower_spec(self):
+        state, graph = fixture()
+        row = state["components"]["cycle"]
+        row["status"] = row["review"]["status"] = "approved"
+        bind_snapshot(state, "cycle")
+        leaf = state["components"]["leaf"]
+        leaf["specs"]["D"]["post_condition"] = "one writable byte"
+        leaf["draft_version"] = leaf["reviews"][0]["draft_version"] = draft_version(leaf)
+        model = self.run_reverse(state, graph, Model(weak=True))
+        self.assertEqual([cid for cid, _ in model.calls], ["cycle"])
+        self.assertEqual(row["final_status"], "conditional")
+        self.assertEqual(self.run_reverse(state, graph, Model()).calls, [])
+
+    def test_reverse_explicitly_resolves_only_grounded_direct_lower_issue(self):
+        state, graph = fixture()
+        row = state["components"]["cycle"]
+        issue = {"kind": "proof_gap", "requirement": "capacity", "call_ids": ["CD"], "reason": "lower storage guarantee"}
+        row["issues"] = {"gap": {**issue, "status": "open"}}
+        row["review"]["issues"] = [issue]
+        bind_snapshot(state, "cycle")
+        reverse_calls = []
+        def model(role, cid):
+            def run(messages, *, timeout):
+                packet = json.loads(messages[1]["content"])
+                reverse_calls.append(cid)
+                report = {"status": "approved"}
+                if cid == "cycle":
+                    self.assertEqual(packet["issues"]["gap"]["call_ids"], ["CD"])
+                    self.assertEqual(packet["pairs"][0]["call_ids"], ["CD"])
+                    report["issue_updates"] = [{"issue_id": "gap", "status": "resolved", "reason": "D guarantees n writable bytes"}]
+                return json.dumps({"tool": "finish", "report": report})
+            return run
+        self.run_reverse(state, graph, model)
+        self.assertEqual(row["final_status"], "approved")
+        self.assertEqual(history_context(row)["reverse_issue_updates"]["gap"]["status"], "resolved")
+        self.assertEqual(reverse_calls, ["cycle", "upper"])
+        reverse_calls.clear()
+        self.run_reverse(state, graph, model)
+        self.assertEqual(reverse_calls, [])
+        state["components"]["leaf"]["status"] = "blocked"
+        self.run_reverse(state, graph, model)
+        self.assertEqual(row["final_status"], "conditional")
+        self.assertEqual(history_context(row)["reverse_issue_updates"], {})
+        self.assertEqual(row["issues"]["gap"]["status"], "open")
+
+    def test_tracked_common_needs_change_invalidates_review(self):
+        state, graph = fixture()
+        row = state["components"]["leaf"]
+        bind_snapshot(state, "leaf")
+        row["common_needs"] = [{"kind": "lemma", "need": "unreviewed bound"}]
+        self.run_reverse(state, graph)
+        self.assertEqual(row["final_status"], "conditional")
+        with self.assertRaisesRegex(ValueError, "current snapshot"):
+            validate_checkpoint(state)
 
     def test_stale_review_is_not_verified_evidence(self):
         state, graph = fixture()

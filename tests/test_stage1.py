@@ -2,9 +2,12 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from stage1.backend import BASE
 from stage1.pipeline import analyze
@@ -51,11 +54,11 @@ class StageOneTests(unittest.TestCase):
         self.reuse = self.root / "reuse.json"
         self.reuse.write_text(json.dumps([{"id": "lib", "root": "ref", "materials": ["ref/api.h"]}]))
 
-    def run_stage(self, *entries):
+    def run_stage(self, *entries, **options):
         output = self.root / "run"
         result = analyze(target=self.target, compile_commands=self.database, output=output,
                          configuration="Linux x86_64 test", entries=entries, reuse_libraries=self.reuse,
-                         deps_root=os.environ.get("LST_DEPS_ROOT", BASE))
+                         deps_root=os.environ.get("LST_DEPS_ROOT", BASE), **options)
         path = output / "stage1.json"
         self.assertEqual(result["schema_version"], 1)
         self.assertEqual(json.loads(path.read_text())["schema_version"], 2)
@@ -64,6 +67,27 @@ class StageOneTests(unittest.TestCase):
 
     def selected(self, result):
         return {result["graph"]["nodes"][i]["name"] for i in result["scope"]["function_ids"]}
+
+    def test_explicit_compiler_with_spaces_preserves_startup_environment(self):
+        real = shutil.which("clang")
+        executable = self.root / "tool chain" / "custom clang"
+        executable.parent.mkdir()
+        inherited = {"CPATH": str(self.reference), "C_INCLUDE_PATH": str(self.reference),
+                     "LD_LIBRARY_PATH": str(self.root / "lib"), "LST_TEST_TOOLCHAIN": "inherited"}
+        executable.write_text(
+            f"#!{sys.executable}\nimport os, sys\n"
+            f"assert all(os.environ.get(k) == v for k, v in {inherited!r}.items())\n"
+            f"os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n"
+        )
+        executable.chmod(0o755)
+        with patch.dict(os.environ, inherited):
+            result = self.run_stage("entry", clang=executable)
+        self.assertEqual(result["status"], "analysis_completed", result["coverage"])
+        self.assertEqual(result["provenance"]["clang_path"], str(executable))
+        raw = json.loads((self.root / "run/raw-graph.json").read_text())
+        self.assertTrue(raw["diagnostics"])
+        self.assertTrue(all(row["command"][0] == str(executable) and row["returncode"] == 0
+                            for row in raw["diagnostics"]))
 
     def test_multi_entry_preserves_callback_recursion_and_same_name(self):
         result = self.run_stage("entry", "main.c:orphan")
