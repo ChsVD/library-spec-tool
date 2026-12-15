@@ -43,6 +43,32 @@ class ComponentRoleTests(unittest.TestCase):
         self.assertEqual(len(captured[0]['compile_profiles']), 5)
         self.assertGreater(len(captured[0]['members']['a']['source']['text']), 150000)
 
+    def test_scope_distinguishes_outside_callers_from_missing_in_scope_supply(self):
+        # The same graph edge is background in a narrow run and an obligation
+        # in a run that includes its caller, even before that caller has a draft.
+        for selected, expected in [({'c': {}}, 'outside_run'),
+                                   ({'ab': {}, 'c': {}}, 'in_scope')]:
+            with self.subTest(expected=expected):
+                self.records = selected
+                def writer(messages, *, timeout):
+                    packet = json.loads(messages[1]['content'])
+                    edge = packet['members']['c']['incoming']['bc']
+                    self.assertEqual(edge['analysis_scope'], expected)
+                    self.assertIsNone(edge['supply_version'])
+                    self.assertEqual(packet['verification_scope']['selected_function_ids'],
+                                     ['c'] if expected == 'outside_run' else ['a', 'b', 'c'])
+                    return self.finish(self.draft('c'))
+                outcome = self.run_role({'component_id': 'c', 'kind': 'write'}, writer)
+                self.records['c'] = {**outcome['value'],
+                                     'material_packet': outcome['material_packet'],
+                                     'material_references': outcome['material_references']}
+                def reviewer(messages, *, timeout):
+                    packet = json.loads(messages[1]['content'])
+                    self.assertEqual(packet['members']['c']['incoming']['bc']['analysis_scope'], expected)
+                    self.assertIn('verification_scope', packet)
+                    return self.finish({'component_id': 'c', 'tag': 'initial', 'status': 'approved'})
+                self.run_role({'component_id': 'c', 'kind': 'review'}, reviewer)
+
     def test_partial_revision_merges_specs_and_supply_by_call_id(self):
         record = self.draft()
         changed = {**BODY, 'post_condition': 'revised result'}

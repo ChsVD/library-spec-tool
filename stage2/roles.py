@@ -18,6 +18,7 @@ tag 取 initial、own_spec、callee_question 或 upstream_change，反馈保留�
 报告格式为 {"results":{"<function_id>":{"tag":"<输入 tag>",...}}}。结果按函数接收，后续仅提交尚未接收的函数。"""
 
 WRITE = """为本轮每个实际使用的 C 函数起草或修订最小中文自然语言规约。
+仅依据显式顶层需求与本次任务实际入边推导内部输入域和必要保证；公开 API 身份、旧内部规约和源码其他用途不自动增加验证目标。
 把仍待证明的必要保障标成假设或适用限制，说明其来源和影响。由直接下层保障的，写入对应供需。
 供写该路径到达调用时能提供的条件与资源；需写返回后确实使用的保证。两条路径能满足相同用途时合写。
 调用者需要从当前函数取得的保障，应明确写在当前函数的公开正文中。
@@ -41,7 +42,7 @@ approved 仅交 tag、status：规约正确且必要保障均已落实。
 conditional 交 tag、status、reason：在所列假设下规约正确，reason 指出哪项假设待证、支撑哪条承诺。
 若全部待证条件仅来自直接下层供需，reason 以“仅待下层兑现：”开头；还有其他待证条件时不要使用此前缀。
 blocked 交 tag、status、reason：即使全部所列前提成立仍有合法反例；reason 写合法输入或路径、实际结果及违反的必要承诺。
-revise 交 tag、status、reason、feedback：问题可由作者处理。reason 写具体条款及反例或需要答复的问题，修改办法由作者决定。
+revise 交 tag、status、reason、feedback：问题可由作者处理。reason 写具体条款及反例或需要答复的问题，并关联受影响的顶层要求或实际入边需求、调用后的具体使用；先核对共享定义，不能因未重复措辞而退修。修改办法由作者决定。
 feedback 仅含 [{kind,target_function_id,call_ids}]。kind=own_spec 指向当前函数，call_ids 可为空；kind=upstream 指向写供需的 caller，
 call_ids 指明该 caller 到当前函数的调用位置。质疑上层供需有误用 revise；上层实际提供条件不清且会改变判断用 conditional 并附 upstream feedback。
 只是等待直接下层兑现时，不发给上层。问题、反例和事实统一写在 reason；不交 evidence、local、issues、dependencies、guarantees 或 assumptions。

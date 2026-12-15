@@ -10,7 +10,8 @@ from stage2.roles import TAGS, CONFIG, common_needs, feedback_ids, make_packet a
 GUIDE = Path(__file__).resolve().parents[1].joinpath('stage2', 'AGENTS.md').read_text(encoding='utf-8').split('正向审核统一交')[0]
 DELEGATION = '主角色可按需委派助手；助手共享本次预算和材料权限，主角色负责唯一最终 JSON。审核助手也只能使用同一份固定材料，不得补读。'
 WRITE = '''为一个强连通分量统一起草或修订中文自然语言规约，单成员也走同一入口。
-从全部入口的不同用途出发，保留各入口适用条件，协调所有成员及组内调用；组内互引不能证明保障。
+从本次顶层需求及范围内入边的实际用途出发，保留各入口适用条件，协调所有成员及组内调用；组内互引不能证明保障。
+verification_scope 标记本次选中函数；incoming 的 analysis_scope=outside_run 仅是图背景，不产生额外入口需求。范围内缺失供给仍待证，不可当作不可达或任意输入。公开 API 身份不自动要求通用契约。
 报告直接包含 component_id、原样 tag、specs（成员 ID 到 signature/pre_condition/post_condition 的映射）、supplies。
 supplies 每项为 {call_id,condition,available,needed}，涵盖 required_call_ids（组内与出组调用）。
 供写到达调用时提供的资源和条件；需写调用后实际使用的保证。内建操作使用按编译配置绑定的已发布规则，缺口说明其影响。
@@ -34,7 +35,7 @@ history 中的问题用 issue_answers:{issue_id:处理结果与依据} 答复；
 '''
 REVIEW = '''统一审核整个强连通分量，只交一个带 component_id 和原样 tag 的结论，不按成员独立交稿。
 只用当前稿作者保存的同一份材料，不补读，不查询编译配置。
-所有 tag 均须完整审核当前全部入口用途、成员规约与实现、组内一致性及全部调用供需，包括未修改而沿用的内容。
+所有 tag 先核对当前承诺是否来自本次顶层需求或范围内入边；再完整审核对应入口用途、成员规约与实现、组内一致性及调用供需，包括未修改而沿用的内容。范围外调用仅为背景。
 own_spec 还须核对原反例和修订依据；callee_question 还须核对原问题、答复和供需实际变化；upstream_change 还须核对新用法及其影响。这些重点不能替代完整审核。
 当前材料中仍未解决的问题必须继续纳入整体结论，认为已解决时说明依据；局部问题得到回答不能据此判整个函数组 approved。
 若本组修订与上层提问同时存在，分别核对。上层没有答案不能取消本组修订；本组错误修正也不能关闭仍未解决的上层缺口。
@@ -46,8 +47,8 @@ blocked 给出前提成立仍违反必要承诺的合法输入或路径、实际
 上层供需可纠正的问题可用 feedback kind=upstream，target_component_id 指上层组，call_ids 限其进入本组的调用。
 跨组质疑仅限外部可提供且会改变判断的新事实，使用同一个 feedback 数组中的 upstream 项，reason 写明所缺外部事实。
 没有新事实的普通待定不发质疑。不得因缺少证明直接判 blocked；blocked 必须有满足当前完整入口条件的实现反例。
-新发现的问题交 issues:[{requirement,call_ids,kind,reason}]，kind 为 spec_error（稿件错误）、proof_gap（未完成义务）或 counterexample（实现反例）。requirement 指明受影响的既有需求；call_ids 只列本组相关调用，无具体调用时为 []。
-对 history.open_issues 中每个问题必须交 issue_updates:[{issue_id,status,reason}]，status 为 open/resolved/not_applicable。关闭必须给证据，不适用必须指出合法的输入版本变化；不能靠缩小顶层范围消除问题。
+新发现的问题交 issues:[{requirement,call_ids,kind,reason}]，kind 为 spec_error（稿件错误）、proof_gap（未完成义务）或 counterexample（实现反例）。requirement 指明顶层材料中的具体要求或范围内入边 call_id 及其 needed；reason 说明缺失性质影响的实际续用和为何现有条款/共享定义不能满足，不能只重述新性质；call_ids 只列本组相关调用，无具体调用时为 []。
+对 history.open_issues 中每个问题必须交 issue_updates:[{issue_id,status,reason}]，status 为 open/resolved/not_applicable。关闭必须给证据；not_applicable 可因合法的输入版本变化，或核对既有基线后证实原反馈不属于必要需求，须说明依据与范围内用途仍被覆盖。不能靠缩小顶层范围消除问题。
 复现已有问题用 issue_updates，不重复新建；历史关闭的问题也可用 status=open 重开。approved 不允许保留开放问题。
 跨组反馈必须用 issue_id 关联已有问题，或 issue_index 关联本次 issues 的从 0 开始的下标；每项至多一种关联。缺口要指向原需求，不得自动强化上层契约。
 contract_proposals 只是建议，不能当成已经接受的前提；写作答复不代表问题已经解决。
@@ -254,13 +255,26 @@ def make_packet(task, graph, records, materials, builtins_by_ident):
         functions.setdefault(ident, {})
     top = [materials.read(path, 1, len(materials.lines(path))) for path in materials.top_level if materials.lines(path)]
     reads, locals_, profiles, rules, required = list(top), {}, {}, {}, []
-    owners = {ident: cid for cid, row in records.items() for ident in row.get("members", [])}
+    owners = {ident: cid for cid, row in records.items()
+              for ident in row.get("members", graph.groups.get(cid, []))}
+    # Keep pending in-scope callers visible even before their first draft.
+    for ident in owners:
+        functions.setdefault(ident, {})
     for ident in members:
         local, excerpts, _, _ = function_packet(
             {**{k: task[k] for k in ('incoming_supplies', 'incoming_versions') if k in task}, 'function_id': ident, 'kind': 'write', 'tag': 'initial'}, graph, functions, materials, builtins_by_ident[ident])
         local.pop('task')
+        # Out-of-run graph edges are context, never implicit public-entry demands.
+        for call_id, site in graph.incoming[ident].items():
+            if site['caller'] not in owners:
+                local['incoming'][call_id] = {
+                    'caller': site['caller'], 'location': site['location'],
+                    'supply': None, 'supply_version': None,
+                    'context_only': True,
+                }
         for call_id, site in local['incoming'].items():
             site['caller_component_id'] = owners.get(site['caller'])
+            site['analysis_scope'] = 'in_scope' if site['caller'] in owners else 'outside_run'
         for call_id, site in local['outgoing'].items():
             site['callee_component_id'] = owners.get(graph.outgoing[ident][call_id].get('callee'))
 
@@ -276,6 +290,8 @@ def make_packet(task, graph, records, materials, builtins_by_ident):
             raise ValueError('draft material snapshot changed')
         reads.append(materials.read(ref['path'], ref['start'], ref['end'], exact=True))
     packet = {'task': deepcopy(task), 'component_id': task['component_id'], 'members': locals_,
+              'verification_scope': {'selected_function_ids': sorted(owners),
+                                     'entry_policy': 'explicit_top_level_and_in_scope_call_demands'},
               'top_level': top, 'configuration': materials.stage1['configuration'], 'compile_profiles': profiles,
               'builtin_rules': rules, 'required_call_ids': sorted(required), 'specs': record.get('specs', {}),
               'supplies': record.get('supplies', []), 'compilation_contexts': record.get('compilation_contexts', [])}
